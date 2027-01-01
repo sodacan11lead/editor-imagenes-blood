@@ -28,3 +28,8 @@ Parches para Blood 0.0.26 (2026-12-28):
 - En el editor (fuera del vendor): Dep ui.tokens declarada en
   package.blood, porque 0.0.26 rechaza referencias a paquetes no
   declarados; y package.lock repineado a refs/tags/v0.0.26.
+
+Blood 0.0.27, 0.0.28 y 0.0.29 (2026-12-30/31): sin parches nuevos.
+`blood rewrite` por pasos no modificó ningún archivo del editor ni del
+vendor, y `blood check`, `blood lint` (0 hallazgos) y `blood test`
+(6/6) pasan con el vendor tal cual estaba parcheado para 0.0.26.

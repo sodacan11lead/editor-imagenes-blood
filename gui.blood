@@ -5,6 +5,11 @@ namespace editor_imagenes_blood
 // principios HIG. Zoom/pan sobre el lienzo, varias regiones de censura
 // pendientes, historial deshacer/rehacer, diálogo de archivos nativo
 // (ui.desktop en Windows/macOS; zenity/kdialog en Linux) y estado breve.
+// Funciones tipo Snipping Tool de Windows 10 sobre la imagen abierta:
+// recorte rectangular y de forma libre, pluma, resaltador, borrador de
+// anotaciones, copiar al portapapeles (Ctrl+C), pegar imagen (Ctrl+V) y
+// guardar la selección. Capturar ventana/pantalla y el retraso no
+// aplican porque no se captura la pantalla.
 
 priv const WIN_W: f32 = 1040.0
 priv const WIN_H: f32 = 980.0
@@ -20,6 +25,11 @@ pub enum Msg {
     SaveJpeg,
     Mode(u64),
     Strength(f32),
+    Brush(f32),
+    Color(u64),
+    CopyImage,
+    SaveSelection,
+    ClearSelection,
     AddPending,
     RemovePending(u64),
     ClearPending,
@@ -38,6 +48,7 @@ pub struct Snapshot {
     pub pixels: Vec<u8> = []
     pub w: u64 = 0
     pub h: u64 = 0
+    pub strokes: Vec<Stroke> = []
 }
 
 pub struct State {
@@ -48,8 +59,17 @@ pub struct State {
     pub w: u64 = 0
     pub h: u64 = 0
     pub image: ui.ImageId = ui.ImageId.none()
-    pub mode: u64 = 1
+    // 0 recortar, 1 forma libre, 2 censurar, 3 pixelar, 4 difuminar,
+    // 5 pluma, 6 marcador, 7 borrador, 8 mover.
+    pub mode: u64 = 2
     pub strength: f32 = 16.0
+    pub brush: f32 = 4.0
+    pub color_idx: u64 = 0
+    pub strokes: Vec<Stroke> = []
+    pub free_points: Vec<Pt2> = []
+    pub has_free: bool = false
+    pub erase_backup: Vec<Stroke> = []
+    pub erased_any: bool = false
     pub has_sel: bool = false
     pub sx0: f32 = 0.0
     pub sy0: f32 = 0.0
@@ -109,6 +129,31 @@ priv fn kind_label(kind: CensorKind) -> str {
     }
 }
 
+// Paleta de pluma/marcador (índice, nombre, RGB).
+priv fn palette_rgb(idx: u64) -> (u8, u8, u8) {
+    match idx {
+        1 => (37u8, 99u8, 235u8)
+        2 => (22u8, 163u8, 74u8)
+        3 => (250u8, 204u8, 21u8)
+        4 => (0u8, 0u8, 0u8)
+        5 => (255u8, 255u8, 255u8)
+        6 => (217u8, 70u8, 239u8)
+        _ => (220u8, 38u8, 38u8)
+    }
+}
+
+priv fn palette_name(idx: u64) -> str {
+    match idx {
+        1 => "Azul"
+        2 => "Verde"
+        3 => "Amarillo"
+        4 => "Negro"
+        5 => "Blanco"
+        6 => "Rosa"
+        _ => "Rojo"
+    }
+}
+
 priv fn draw(s: State, mut v: ui.View<Msg>) {
     let t = s.theme
     let (dw, dh) = fit_size(s)
@@ -121,9 +166,18 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     let sel_ink = hero.ink(t.danger)
     let pend_ink = hero.ink(t.warning)
     let regions = s.pending_regions.clone()
+    let strokes = s.strokes.clone()
+    let free_points = s.free_points.clone()
+    let has_free = s.has_free
     let img_w = s.w
     let img_h = s.h
-    let hint = if has_sel && s.w > 0 {
+    let hint = if s.has_free && s.free_points.len() >= 3 {
+        "Forma libre lista: Aplicar recorta con transparente fuera, Ctrl+C copia la selección."
+    } else if s.mode == 5 || s.mode == 6 {
+        "Dibuja sobre la imagen. Los trazos se componen al guardar o copiar (Ctrl+C)."
+    } else if s.mode == 7 {
+        "Pasa el borrador sobre un trazo para quitarlo entero."
+    } else if has_sel && s.w > 0 {
         let rw = (std.f32.abs(s.sx1 - s.sx0) * s.w.to_f32()).to_u64()
         let rh = (std.f32.abs(s.sy1 - s.sy0) * s.h.to_f32()).to_u64()
         "Selección de ${rw} × ${rh} px · rueda para zoom · modo Mover para desplazar"
@@ -142,11 +196,18 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .OpenDialog)
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .SavePng)
         v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteFiles)
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopyImage)
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .ClearSelection)
+        v.key(.Escape, ui.Mods {}, .ClearSelection)
         v.key(.Char { ch: 'c' }, ui.Mods {}, .Mode(0))
-        v.key(.Char { ch: 'b' }, ui.Mods {}, .Mode(1))
-        v.key(.Char { ch: 'p' }, ui.Mods {}, .Mode(2))
-        v.key(.Char { ch: 'd' }, ui.Mods {}, .Mode(3))
-        v.key(.Char { ch: 'm' }, ui.Mods {}, .Mode(4))
+        v.key(.Char { ch: 'f' }, ui.Mods {}, .Mode(1))
+        v.key(.Char { ch: 'b' }, ui.Mods {}, .Mode(2))
+        v.key(.Char { ch: 'p' }, ui.Mods {}, .Mode(3))
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Mode(4))
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Mode(5))
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .Mode(6))
+        v.key(.Char { ch: 'e' }, ui.Mods {}, .Mode(7))
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .Mode(8))
         v.key(.Char { ch: '=' }, ui.Mods {}, .ZoomIn)
         v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .ZoomIn)
         v.key(.Char { ch: '-' }, ui.Mods {}, .ZoomOut)
@@ -155,7 +216,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
                 v.col("titles", ui.Box { gap: 4.0 }) { mut v =>
                     hero.heading(mut v, "title", "Editor de imágenes", t, .H2)
-                    hero.text(mut v, "subtitle", "Recorta, censura y guarda siempre sin metadatos ni EXIF.", t, hero.Text { muted: true, size: t.font_sm, width: .Fixed(560.0) })
+                    hero.text(mut v, "subtitle", "Recorta, censura, anota como en Snipping Tool y guarda sin metadatos ni EXIF.", t, hero.Text { muted: true, size: t.font_sm, width: .Fixed(560.0) })
                 }
                 v.spacer("space", .Fill, .Hug)
                 v.col("tag-wrap", ui.Box { w: .Hug }) { mut v =>
@@ -213,6 +274,63 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                                 c.line(ui.canvas.Pt.new(sel_x + sel_w, sel_y + sel_h), ui.canvas.Pt.new(sel_x, sel_y + sel_h), st2)
                                 c.line(ui.canvas.Pt.new(sel_x, sel_y + sel_h), ui.canvas.Pt.new(sel_x, sel_y), st2)
                             }
+                            if img_w > 0 {
+                                // Capa de anotaciones (pluma/marcador). El
+                                // canvas admite 256 trazos por caja: se
+                                // dibujan hasta 220 segmentos de vista
+                                // previa; al guardar se componen todos.
+                                let scale = iw2 / img_w.to_f32()
+                                let drawn: u64 = 0
+                                for si in 0..strokes.len() {
+                                    let st = strokes[si]
+                                    let alpha = if st.kind is .Highlight { 0.38 } else { 1.0 }
+                                    let ink = ui.Color {
+                                        r: st.r.to_f32() / 255.0,
+                                        g: st.g.to_f32() / 255.0,
+                                        b: st.b.to_f32() / 255.0,
+                                        a: alpha,
+                                    }
+                                    let style = ui.canvas.StrokeStyle {
+                                        width: std.f32.max(1.0, st.thickness.to_f32() * scale),
+                                        ink,
+                                    }
+                                    if st.points.len() == 1 && drawn < 220 {
+                                        let px = ix + st.points[0].x.to_f32() * scale
+                                        let py = iy + st.points[0].y.to_f32() * scale
+                                        c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + 0.5, py), style)
+                                        drawn += 1
+                                    }
+                                    for pi in 1..st.points.len() {
+                                        if drawn >= 220 { break }
+                                        let ax = ix + st.points[pi - 1].x.to_f32() * scale
+                                        let ay = iy + st.points[pi - 1].y.to_f32() * scale
+                                        let bx = ix + st.points[pi].x.to_f32() * scale
+                                        let by = iy + st.points[pi].y.to_f32() * scale
+                                        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), style)
+                                        drawn += 1
+                                    }
+                                }
+                                if has_free && free_points.len() > 1 {
+                                    let st2 = ui.canvas.StrokeStyle { width: 2.0, ink: sel_ink }
+                                    for pi in 1..free_points.len() {
+                                        if drawn >= 250 { break }
+                                        let ax = ix + free_points[pi - 1].x.to_f32() * scale
+                                        let ay = iy + free_points[pi - 1].y.to_f32() * scale
+                                        let bx = ix + free_points[pi].x.to_f32() * scale
+                                        let by = iy + free_points[pi].y.to_f32() * scale
+                                        c.line(ui.canvas.Pt.new(ax, ay), ui.canvas.Pt.new(bx, by), st2)
+                                        drawn += 1
+                                    }
+                                    if free_points.len() >= 3 && drawn < 252 {
+                                        let last = free_points[free_points.len() - 1]
+                                        let first = free_points[0]
+                                        c.line(
+                                            ui.canvas.Pt.new(ix + last.x.to_f32() * scale, iy + last.y.to_f32() * scale),
+                                            ui.canvas.Pt.new(ix + first.x.to_f32() * scale, iy + first.y.to_f32() * scale),
+                                            st2)
+                                    }
+                                }
+                            }
                         }
                     }
                     v.on_drag(|ev| .Some(.Drag(ev)))
@@ -226,26 +344,46 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
             v.row("tools", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 hero.tabs(mut v, "modes", [
                     hero.Item { key: "crop", label: "Recortar", icon: .Some(.Crop) },
+                    hero.Item { key: "free", label: "Libre", icon: .Some(.Scissors) },
                     hero.Item { key: "black", label: "Censurar", icon: .Some(.EyeOff) },
                     hero.Item { key: "pixel", label: "Pixelar", icon: .Some(.Grid2x2) },
                     hero.Item { key: "blur", label: "Difuminar", icon: .Some(.Sparkles) },
-                    hero.Item { key: "move", label: "Mover", icon: .Some(.Maximize) },
-                ], s.mode, t, hero.Tabs { size: .Lg, item_width: 118.0 }) { n => .Mode(n.index) }
-                v.spacer("tools-space", .Fill, .Hug)
-                hero.button(mut v, "undo", "Deshacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Undo2), disabled: s.undo_stack.len() == 0 }, .Undo)
-                hero.button(mut v, "redo", "Rehacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Redo2), disabled: s.redo_stack.len() == 0 }, .Redo)
+                    hero.Item { key: "pen", label: "Pluma", icon: .Some(.Pencil) },
+                    hero.Item { key: "marker", label: "Marcador", icon: .Some(.SquarePen) },
+                    hero.Item { key: "eraser", label: "Borrador", icon: .Some(.Trash2) },
+                    hero.Item { key: "move", label: "Mover", icon: .Some(.Move) },
+                ], s.mode, t, hero.Tabs { size: .Lg, item_width: 104.0 }) { n => .Mode(n.index) }
             }
-            if s.mode == 2 || s.mode == 3 {
+            if s.mode == 3 || s.mode == 4 {
                 v.row("strength-row", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-                    hero.slider(mut v, "strength", if s.mode == 2 { "Tamaño de bloque (px)" } else { "Radio de difuminado (px)" }, s.strength, t, hero.Slider { min: if s.mode == 2 { 4.0 } else { 2.0 }, max: if s.mode == 2 { 64.0 } else { 40.0 }, step: 1.0, width: 320.0 }) { value => .Strength(value) }
+                    hero.slider(mut v, "strength", if s.mode == 3 { "Tamaño de bloque (px)" } else { "Radio de difuminado (px)" }, s.strength, t, hero.Slider { min: if s.mode == 3 { 4.0 } else { 2.0 }, max: if s.mode == 3 { 64.0 } else { 40.0 }, step: 1.0, width: 320.0 }) { value => .Strength(value) }
                     v.spacer("strength-space", .Fill, .Hug)
                     hero.button(mut v, "add-pending2", "Añadir región", t, hero.Button { variant: .Secondary, icon: .Some(.Plus), disabled: !s.has_sel }, .AddPending)
                 }
-            } else if s.mode == 1 {
+            } else if s.mode == 2 {
                 v.row("add-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                     hero.text(mut v, "add-hint", "Selecciona y añade varias regiones antes de aplicar.", t, hero.Text { muted: true, size: t.font_sm })
                     v.spacer("add-space", .Fill, .Hug)
                     hero.button(mut v, "add-pending", "Añadir región", t, hero.Button { variant: .Secondary, icon: .Some(.Plus), disabled: !s.has_sel }, .AddPending)
+                }
+            } else if s.mode == 5 || s.mode == 6 || s.mode == 7 {
+                v.row("brush-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if s.mode != 7 {
+                        for ci in 0..7u64 {
+                            hero.button(mut v, "color-${ci}", palette_name(ci), t, hero.Button {
+                                variant: if s.color_idx == ci { .Primary } else { .Secondary },
+                                size: .Sm,
+                            }, .Color(ci))
+                        }
+                    } else {
+                        hero.text(mut v, "eraser-hint", "El borrador quita trazos enteros de pluma y marcador.", t, hero.Text { muted: true, size: t.font_sm })
+                    }
+                    v.spacer("brush-space", .Fill, .Hug)
+                    hero.slider(mut v, "brush", if s.mode == 7 { "Radio del borrador (px)" } else { "Grosor (px)" }, s.brush, t, hero.Slider { min: 1.0, max: 40.0, step: 1.0, width: 220.0 }) { value => .Brush(value) }
+                }
+            } else if s.mode == 1 {
+                v.row("free-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    hero.text(mut v, "free-hint", "Arrastra un trazo cerrado alrededor de lo que quieres conservar.", t, hero.Text { muted: true, size: t.font_sm })
                 }
             }
             if s.pending_regions.len() > 0 {
@@ -258,13 +396,17 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
                 }
             }
             v.row("apply-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                hero.button(mut v, "undo", "Deshacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Undo2), disabled: s.undo_stack.len() == 0 }, .Undo)
+                hero.button(mut v, "redo", "Rehacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Redo2), disabled: s.redo_stack.len() == 0 }, .Redo)
                 v.spacer("apply-space", .Fill, .Hug)
-                hero.button(mut v, "apply", if s.pending_regions.len() > 0 { "Aplicar (${s.pending_regions.len()})" } else { "Aplicar" }, t, hero.Button { size: .Lg, icon: .Some(.Check), disabled: !s.has_sel && s.pending_regions.len() == 0 }, .Apply)
+                hero.button(mut v, "copy", "Copiar (Ctrl+C)", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Copy), disabled: s.w == 0 }, .CopyImage)
+                hero.button(mut v, "apply", if s.pending_regions.len() > 0 { "Aplicar (${s.pending_regions.len()})" } else { "Aplicar" }, t, hero.Button { size: .Lg, icon: .Some(.Check), disabled: !s.has_sel && !s.has_free && s.pending_regions.len() == 0 }, .Apply)
             }
             hero.separator(mut v, "sep", .Horizontal, t)
             v.row("save-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
                 hero.text(mut v, "save-hint", if s.path.len() > 0 { "Copia limpia: ${clean_name(s.path, false)}" } else { "Se guardará como copia limpia, sin metadatos." }, t, hero.Text { muted: true, size: t.font_sm })
                 v.spacer("save-space", .Fill, .Hug)
+                hero.button(mut v, "save-sel", "Guardar selección…", t, hero.Button { variant: .Secondary, icon: .Some(.Scissors), disabled: s.w == 0 || (!s.has_sel && !s.has_free) }, .SaveSelection)
                 hero.button(mut v, "save-jpeg", "JPEG limpio…", t, hero.Button { variant: .Secondary, icon: .Some(.Download), disabled: s.w == 0 }, .SaveJpeg)
                 hero.button(mut v, "save-png", "Guardar PNG limpio…", t, hero.Button { icon: .Some(.Save), disabled: s.w == 0 }, .SavePng)
             }
@@ -280,6 +422,28 @@ priv fn clamp01(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
 priv fn to_frac(s: State, px: f32, py: f32) -> (f32, f32) {
     let (ix, iy, iw2, ih2) = img_rect(s)
     (clamp01((px - ix) / std.f32.max(1.0, iw2)), clamp01((py - iy) / std.f32.max(1.0, ih2)))
+}
+
+priv fn to_pixel(s: State, px: f32, py: f32) -> Pt2 {
+    let (fx, fy) = to_frac(s, px, py)
+    Pt2 {
+        x: (fx * s.w.to_f32()).to_i64(),
+        y: (fy * s.h.to_f32()).to_i64(),
+    }
+}
+
+priv fn erase_at(mut s: State, pt: Pt2) {
+    if s.strokes.len() == 0 { return }
+    let (kept, removed) = erase_strokes(s.strokes.view_of(), [pt], s.brush.to_u64())
+    if removed > 0 {
+        if !s.erased_any {
+            // Historial con los trazos de antes de empezar a borrar.
+            push_snapshot(mut s, move s.erase_backup.clone())
+            s.erased_any = true
+        }
+        s.strokes = move kept
+        set_status(mut s, "trazo borrado (${s.strokes.len()} quedan)")
+    }
 }
 
 priv fn zoom_at(mut s: State, factor: f32, px: f32, py: f32) {
@@ -312,10 +476,23 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .PasteFiles => s.pending = 8
         .Mode(mode) => {
             s.mode = mode
-            if mode == 2 && s.strength < 4.0 { s.strength = 16.0 }
-            if mode == 3 && s.strength > 40.0 { s.strength = 12.0 }
+            if mode == 3 && s.strength < 4.0 { s.strength = 16.0 }
+            if mode == 4 && s.strength > 40.0 { s.strength = 12.0 }
+            if mode == 5 && s.brush > 12.0 { s.brush = 4.0 }
+            if mode == 6 && s.brush < 8.0 { s.brush = 14.0 }
+            if mode == 7 && s.brush < 6.0 { s.brush = 12.0 }
         }
         .Strength(value) => s.strength = value
+        .Brush(value) => s.brush = value
+        .Color(idx) => s.color_idx = idx
+        .CopyImage => s.pending = 10
+        .SaveSelection => s.pending = 11
+        .ClearSelection => {
+            s.has_sel = false
+            s.has_free = false
+            s.free_points = []
+            s.pending_regions = []
+        }
         .AddPending => s.pending = 9
         .RemovePending(i) => {
             if i < s.pending_regions.len() {
@@ -339,7 +516,7 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             if s.w > 0 {
                 let px = ev.x - ev.rect.x
                 let py = ev.y - ev.rect.y
-                if s.mode == 4 {
+                if s.mode == 8 {
                     match ev.kind {
                         .Start => { s.pan_start_x = s.anchor_x; s.pan_start_y = s.anchor_y }
                         .Move | .End => {
@@ -351,10 +528,74 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
                         }
                         .Cancel => {}
                     }
+                } else if s.mode == 5 || s.mode == 6 {
+                    let pt = to_pixel(s, px, py)
+                    match ev.kind {
+                        .Start => {
+                            push_history(mut s)
+                            let (r, g, b) = palette_rgb(s.color_idx)
+                            s.strokes.push(Stroke {
+                                kind: if s.mode == 6 { .Highlight } else { .Pen },
+                                r, g, b,
+                                thickness: s.brush.to_u64(),
+                                points: [pt],
+                            })
+                        }
+                        .Move | .End => {
+                            if s.strokes.len() > 0 {
+                                let last = s.strokes.len() - 1
+                                let pts = s.strokes[last].points.clone()
+                                let prev = pts[pts.len() - 1]
+                                let dx = pt.x - prev.x
+                                let dy = pt.y - prev.y
+                                if dx * dx + dy * dy >= 1 {
+                                    pts.push(pt)
+                                    s.strokes[last].points = move pts
+                                }
+                            }
+                        }
+                        .Cancel => {}
+                    }
+                } else if s.mode == 7 {
+                    let pt = to_pixel(s, px, py)
+                    match ev.kind {
+                        .Start => {
+                            s.erase_backup = s.strokes.clone()
+                            s.erased_any = false
+                            erase_at(mut s, pt)
+                        }
+                        .Move | .End => erase_at(mut s, pt)
+                        .Cancel => {}
+                    }
+                } else if s.mode == 1 {
+                    let pt = to_pixel(s, px, py)
+                    match ev.kind {
+                        .Start => {
+                            s.free_points = [pt]
+                            s.has_free = true
+                            s.has_sel = false
+                        }
+                        .Move | .End => {
+                            if s.has_free && s.free_points.len() > 0 {
+                                let prev = s.free_points[s.free_points.len() - 1]
+                                let dx = pt.x - prev.x
+                                let dy = pt.y - prev.y
+                                if dx * dx + dy * dy >= 4 {
+                                    s.free_points.push(pt)
+                                }
+                            }
+                        }
+                        .Cancel => { s.has_free = false; s.free_points = [] }
+                    }
                 } else {
                     let (fx, fy) = to_frac(s, px, py)
                     match ev.kind {
-                        .Start => { s.sx0 = fx; s.sy0 = fy; s.sx1 = fx; s.sy1 = fy; s.has_sel = true }
+                        .Start => {
+                            s.sx0 = fx; s.sy0 = fy; s.sx1 = fx; s.sy1 = fy
+                            s.has_sel = true
+                            s.has_free = false
+                            s.free_points = []
+                        }
                         .Move | .End => { s.sx1 = fx; s.sy1 = fy }
                         .Cancel => s.has_sel = false
                     }
@@ -374,14 +615,58 @@ priv fn selection_region(s: State) -> Option<Region> {
     region_from_corners(x0, y0, x1, y1, s.w, s.h)
 }
 
-priv fn push_history(mut s: State) {
-    s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
-    if s.undo_stack.len() > 20 {
+priv fn push_snapshot(mut s: State, move strokes: Vec<Stroke>) {
+    s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h, strokes })
+    // Presupuesto de memoria: con imágenes de 32 MP cada foto pesa
+    // 128 MB; se conservan como mucho ~256 MB de historial y 20 pasos.
+    let total: u64 = 0
+    for i in 0..s.undo_stack.len() { total += s.undo_stack[i].pixels.len() }
+    while s.undo_stack.len() > 20 || (total > 268435456 && s.undo_stack.len() > 1) {
+        total -= s.undo_stack[0].pixels.len()
         let kept: Vec<Snapshot> = []
         for i in 1..s.undo_stack.len() { kept.push(s.undo_stack[i].clone()) }
         s.undo_stack = move kept
     }
     s.redo_stack = []
+}
+
+priv fn push_history(mut s: State) {
+    push_snapshot(mut s, move s.strokes.clone())
+}
+
+/// Compone la capa de anotaciones sobre los píxeles y la vacía.
+/// Se llama antes de operaciones destructivas (recortar/censurar) para
+/// que las coordenadas de los trazos no queden obsoletas.
+priv fn flatten_strokes(mut s: State) {
+    if s.strokes.len() > 0 {
+        let strokes = s.strokes.clone()
+        apply_strokes(mut s.pixels, s.w, s.h, strokes.view_of())
+        s.strokes = []
+        s.preview_dirty = true
+    }
+}
+
+/// Píxeles con las anotaciones compuestas, sin tocar el estado.
+priv fn flattened_pixels(s: State) -> Vec<u8> {
+    let out = s.pixels.clone()
+    if s.strokes.len() > 0 {
+        apply_strokes(mut out, s.w, s.h, s.strokes.view_of())
+    }
+    move out
+}
+
+/// Píxeles de la selección actual (forma libre o rectángulo) con las
+/// anotaciones compuestas; `.None` si no hay selección.
+priv fn selection_pixels(s: State) -> Option<(Vec<u8>, u64, u64)> {
+    if s.w == 0 { return .None }
+    let flat = flattened_pixels(s)
+    if s.has_free && s.free_points.len() >= 3 {
+        return .Some(freeform_crop(flat.view_of(), s.w, s.h, s.free_points.view_of()))
+    }
+    let sel = selection_region(s)
+    if sel is .None { return .None }
+    let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
+    .Some((crop_rgba(flat.view_of(), s.w, s.h, r), r.w, r.h))
 }
 
 priv fn config_dir() -> str needs { std.sys.Env } {
@@ -417,6 +702,7 @@ priv fn external_dialog(save: bool, dir: str, name: str) -> Option<str> needs { 
         std.sys.arg(mut cmd, "--title=${if save { "Guardar copia limpia" } else { "Abrir imagen" }}")
         if save {
             std.sys.arg(mut cmd, "--save")
+            std.sys.arg(mut cmd, "--confirm-overwrite")
             std.sys.arg(mut cmd, "--filename=${join_path(dir, name)}")
         } else if dir.len() > 0 {
             std.sys.arg(mut cmd, "--filename=${dir}")
@@ -442,23 +728,31 @@ priv fn external_dialog(save: bool, dir: str, name: str) -> Option<str> needs { 
     .None
 }
 
-// Abre el diálogo nativo; en Linux cae a zenity/kdialog.
-priv fn pick_open(s: State) -> Option<str> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+// Abre el diálogo nativo; en Linux cae a zenity/kdialog. Devuelve
+// (ruta, hubo_diálogo): cancelar en un diálogo real es (.None, true) y
+// no debe confundirse con "sin diálogo", porque al guardar eso
+// escribía la copia automática aunque el usuario hubiera cancelado.
+priv fn pick_open(s: State) -> (Option<str>, bool) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dir: Option<str> = if s.last_dir.len() > 0 { .Some(s.last_dir.clone()) } else { .None }
     let native = try {
         ui.desktop.open_files(ui.desktop.OpenFileOptions {
             title: .Some("Abrir imagen"), directory: dir,
             allowed_extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
         })?
-    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => return external_dialog(false, s.last_dir, "") }
+    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => {
+        let ext = external_dialog(false, s.last_dir, "")
+        return match move ext {
+            .Some(p) => if p.len() > 0 { (.Some(p), true) } else { (.None, true) }
+            .None => (.None, false)
+        }
+    } }
     match move native {
-        .Some(files) => if files.len() > 0 { .Some(files[0].clone()) } else { .None }
-        .None => .None
+        .Some(files) => if files.len() > 0 { (.Some(files[0].clone()), true) } else { (.None, true) }
+        .None => (.None, true)
     }
 }
 
-priv fn pick_save(s: State, jpeg: bool) -> Option<str> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let name = clean_name(if s.path.len() > 0 { s.path.clone() } else { "imagen.png" }, jpeg)
+priv fn pick_save(s: State, jpeg: bool, name: str) -> (Option<str>, bool) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let dir: str = if s.last_dir.len() > 0 { s.last_dir.clone() } else { parent_dir(s.path) }
     let native = try {
         ui.desktop.save_file(ui.desktop.SaveFileOptions {
@@ -467,15 +761,20 @@ priv fn pick_save(s: State, jpeg: bool) -> Option<str> needs { ui.desktop.Host, 
             default_name: .Some(name.clone()),
             allowed_extensions: [if jpeg { "jpg" } else { "png" }],
         })?
-    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => return external_dialog(true, dir, name) }
-    move native
+    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => {
+        let ext = external_dialog(true, dir, name)
+        return match move ext {
+            .Some(p) => if p.len() > 0 { (.Some(p), true) } else { (.None, true) }
+            .None => (.None, false)
+        }
+    } }
+    match move native {
+        .Some(p) => (.Some(p), true)
+        .None => (.None, true)
+    }
 }
 
-priv fn load_path(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
-        set_status(mut s, "no pude leer esa ruta")
-        return
-    } }
+priv fn load_bytes(mut s: State, bytes: Vec<u8>, path: str) needs { std.sys.Env, std.sys.Fs } {
     let had_meta = has_metadata(bytes.view_of())
     let loaded = try { load_clean(bytes.view_of())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
         set_status(mut s, "formato no soportado o archivo dañado")
@@ -490,6 +789,9 @@ priv fn load_path(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
     if dir.len() > 0 { s.last_dir = dir }
     remember_dir(s)
     s.has_sel = false
+    s.has_free = false
+    s.free_points = []
+    s.strokes = []
     s.pending_regions = []
     s.undo_stack = []
     s.redo_stack = []
@@ -504,72 +806,197 @@ priv fn load_path(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
     })
 }
 
+priv fn load_path(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        set_status(mut s, "no pude leer esa ruta")
+        return
+    } }
+    load_bytes(mut s, bytes, path)
+}
+
+/// Guarda píxeles como copia limpia verificada (PNG o JPEG).
+priv fn save_pixels(mut s: State, pixels: Vec<u8>, w: u64, h: u64, jpeg: bool, name: str) needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (target, had_dialog) = pick_save(s, jpeg, name)
+    let out_path = match move target {
+        .Some(p) => p
+        .None => if had_dialog {
+            set_status(mut s, "guardado cancelado")
+            return
+        } else {
+            // Sin diálogo (Linux sin zenity/kdialog): copia automática
+            // en la última carpeta con el nombre limpio.
+            let dir = if s.last_dir.len() > 0 { s.last_dir.clone() } else { parent_dir(s.path) }
+            join_path(dir, name)
+        }
+    }
+    let encoded = try { encode_clean(pixels, w, h, jpeg)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+        set_status(mut s, "no pude codificar la imagen")
+        return
+    } }
+    let clean = !has_metadata(encoded.view_of())
+    let saved = try { std.sys.Fs.write_atomic(out_path, encoded.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if saved {
+        let dir = parent_dir(out_path)
+        if dir.len() > 0 { s.last_dir = dir }
+        remember_dir(s)
+    }
+    set_status(mut s, if saved && clean {
+        "guardada en ${out_path} · verificada sin metadatos ni exif"
+    } else if saved {
+        "guardada en ${out_path} · ojo: la verificación detectó metadatos"
+    } else {
+        "no pude guardar en esa ruta"
+    })
+}
+
+
+// Portapapeles PNG: ui.desktop lo implementa en Windows/macOS y en
+// Linux es stub Unsupported, así que ahí se cae a xclip (X11) o
+// wl-copy/wl-paste (Wayland) si están instalados, igual que el
+// diálogo de archivos cae a zenity/kdialog.
+priv fn clipboard_temp_path() -> str needs { std.sys.Env } {
+    let dir = config_dir()
+    if dir.len() == 0 { return "/tmp/editor-imagenes-portapapeles.png" }
+    join_path(dir, "portapapeles.png")
+}
+
+priv fn run_quiet(prog: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+    out.status is .Code { code: 0u8 }
+}
+
+priv fn clipboard_copy_png(s: State, png: [u8]) -> bool needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let native = try { ui.desktop.clipboard_write_png(png)?; true } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => false }
+    if native { return true }
+    let dir = config_dir()
+    if dir.len() > 0 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let tmp = clipboard_temp_path()
+    let wrote = try { std.sys.Fs.write_atomic(tmp, png)?; true } catch { std.sys.IoError { .. } => false }
+    if !wrote { return false }
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY")
+    if wayland is .Some(_) {
+        let wl = std.sys.which("wl-copy", .BinaryOnly)
+        if wl is .Some(prog) {
+            return run_quiet("sh", ["-c", r#""$1" --type image/png < "$2""#, "sh", prog, tmp.clone()])
+        }
+    }
+    let xclip = std.sys.which("xclip", .BinaryOnly)
+    if xclip is .Some(prog) {
+        return run_quiet(prog, ["-selection", "clipboard", "-t", "image/png", "-i", tmp.clone()])
+    }
+    false
+}
+
+priv fn clipboard_paste_png(s: State) -> Option<Vec<u8>> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let native = try { ui.desktop.clipboard_read_png()? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => .None }
+    if native is .Some(bytes) { return .Some(move bytes) }
+    let dir = config_dir()
+    if dir.len() > 0 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let tmp = clipboard_temp_path()
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY")
+    let ok = false
+    if wayland is .Some(_) {
+        let wl = std.sys.which("wl-paste", .BinaryOnly)
+        if wl is .Some(prog) {
+            ok = run_quiet("sh", ["-c", r#""$1" --type image/png > "$2" 2>/dev/null"#, "sh", prog, tmp.clone()])
+        }
+    }
+    if !ok {
+        let xclip = std.sys.which("xclip", .BinaryOnly)
+        if xclip is .Some(prog) {
+            ok = run_quiet("sh", ["-c", r#""$1" -selection clipboard -t image/png -o > "$2" 2>/dev/null"#, "sh", prog, tmp.clone()])
+        }
+    }
+    if !ok { return .None }
+    let bytes = try { std.sys.Fs.read(tmp)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() == 0 { return .None }
+    .Some(move bytes)
+}
+
 priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
     let action = s.pending
     s.pending = 0
     if action == 1 {
         load_path(mut s, s.path.clone())
     } else if action == 7 {
-        let picked = pick_open(s)
-        if picked is .Some(path) && path.len() > 0 {
+        let (picked, had_dialog) = pick_open(s)
+        if picked is .Some(path) {
             load_path(mut s, path)
-        } else if picked is .Some(_) {
+        } else if had_dialog {
             set_status(mut s, "apertura cancelada")
         } else {
             set_status(mut s, "sin diálogo disponible: escribe la ruta y pulsa Abrir ruta")
         }
     } else if action == 8 {
-        let files = try { ui.desktop.clipboard_read_files()? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => [] }
-        if files.len() > 0 {
-            load_path(mut s, files[0].clone())
+        // Ctrl+V: primero imagen PNG del portapapeles (como Snipping
+        // Tool), si no, un archivo copiado en el explorador.
+        let png = clipboard_paste_png(s)
+        if png is .Some(bytes) {
+            load_bytes(mut s, bytes, "portapapeles.png")
         } else {
-            set_status(mut s, "no hay un archivo copiado en el portapapeles")
+            let files = try { ui.desktop.clipboard_read_files()? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => [] }
+            if files.len() > 0 {
+                load_path(mut s, files[0].clone())
+            } else {
+                set_status(mut s, "no hay imagen ni archivo copiado en el portapapeles")
+            }
         }
+    } else if action == 10 {
+        if s.w == 0 {
+            set_status(mut s, "primero abre una imagen")
+            return
+        }
+        let (pixels, w, h) = match selection_pixels(s) {
+            .Some(sel) => sel
+            .None => (flattened_pixels(s), s.w, s.h)
+        }
+        let encoded = try { encode_clean(pixels, w, h, false)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            set_status(mut s, "no pude codificar la imagen para copiar")
+            return
+        } }
+        let clean = !has_metadata(encoded.view_of())
+        let ok = clipboard_copy_png(s, encoded.view_of())
+        set_status(mut s, if ok && clean {
+            "copiada al portapapeles ${w}x${h} · sin metadatos ni exif"
+        } else if ok {
+            "copiada al portapapeles · ojo: la verificación detectó metadatos"
+        } else {
+            "no pude copiar: en Linux instala xclip o wl-clipboard"
+        })
+    } else if action == 11 {
+        let sel = selection_pixels(s)
+        if sel is .None {
+            set_status(mut s, "selecciona primero una región o un trazo de forma libre")
+            return
+        }
+        let (pixels, w, h) = sel.unwrap_or(([], 0, 0))
+        save_pixels(mut s, pixels, w, h, false, "seleccion-limpia.png")
     } else if action == 2 || action == 3 {
         if s.w == 0 {
             set_status(mut s, "primero abre una imagen")
             return
         }
         let jpeg = action == 3
-        let target = pick_save(s, jpeg)
-        let out_path = match move target {
-            .Some(p) => if p.len() > 0 { p } else {
-                set_status(mut s, "guardado cancelado")
-                return
-            }
-            .None => {
-                // Sin diálogo (Linux sin zenity/kdialog): copia automática
-                // en la última carpeta con el nombre limpio.
-                let dir = if s.last_dir.len() > 0 { s.last_dir.clone() } else { parent_dir(s.path) }
-                join_path(dir, clean_name(s.path, jpeg))
-            }
-        }
-        let encoded = try { encode_clean(s.pixels.clone(), s.w, s.h, jpeg)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
-            set_status(mut s, "no pude codificar la imagen")
-            return
-        } }
-        let clean = !has_metadata(encoded.view_of())
-        let saved = try { std.sys.Fs.write_atomic(out_path, encoded.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        if saved {
-            let dir = parent_dir(out_path)
-            if dir.len() > 0 { s.last_dir = dir }
-            remember_dir(s)
-        }
-        set_status(mut s, if saved && clean {
-            "guardada en ${out_path} · verificada sin metadatos ni exif"
-        } else if saved {
-            "guardada en ${out_path} · ojo: la verificación detectó metadatos"
-        } else {
-            "no pude guardar en esa ruta"
-        })
+        let name = clean_name(if s.path.len() > 0 { s.path.clone() } else { "imagen.png" }, jpeg)
+        save_pixels(mut s, flattened_pixels(s), s.w, s.h, jpeg, name)
     } else if action == 9 {
         let sel = selection_region(s)
-        if sel is .None || s.mode == 0 || s.mode == 4 {
+        if sel is .None || (s.mode != 2 && s.mode != 3 && s.mode != 4) {
             set_status(mut s, "selecciona una región con una herramienta de censura")
             return
         }
+        if s.pending_regions.len() >= 12 {
+            set_status(mut s, "máximo 12 regiones pendientes: aplica o quita alguna")
+            return
+        }
         let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
-        let kind: CensorKind = match s.mode { 2 => .Pixelate, 3 => .Blur, _ => .Black }
+        let kind: CensorKind = match s.mode { 3 => .Pixelate, 4 => .Blur, _ => .Black }
         s.pending_regions.push(PendingRegion { rect: r, kind, strength: s.strength.to_u64() })
         s.has_sel = false
         set_status(mut s, "región añadida (${s.pending_regions.len()} pendiente(s))")
@@ -582,7 +1009,8 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
             }
             let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
             push_history(mut s)
-            s.pixels = crop_rgba(s.pixels.view_of(), s.w, r)
+            flatten_strokes(mut s)
+            s.pixels = crop_rgba(s.pixels.view_of(), s.w, s.h, r)
             s.w = r.w
             s.h = r.h
             s.pending_regions = []
@@ -590,8 +1018,30 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
             s.anchor_x = 0.5
             s.anchor_y = 0.5
             set_status(mut s, "recortada a ${r.w}x${r.h}")
+        } else if s.mode == 1 {
+            if !s.has_free || s.free_points.len() < 3 {
+                set_status(mut s, "dibuja primero un trazo cerrado de forma libre")
+                return
+            }
+            push_history(mut s)
+            flatten_strokes(mut s)
+            let (pixels, w, h) = freeform_crop(s.pixels.view_of(), s.w, s.h, s.free_points.view_of())
+            s.pixels = move pixels
+            s.w = w
+            s.h = h
+            s.pending_regions = []
+            s.has_free = false
+            s.free_points = []
+            s.zoom = 1.0
+            s.anchor_x = 0.5
+            s.anchor_y = 0.5
+            set_status(mut s, "forma libre recortada a ${w}x${h} · fuera transparente")
+        } else if s.mode == 5 || s.mode == 6 || s.mode == 7 {
+            set_status(mut s, "los trazos ya están en la capa: guarda o copia con Ctrl+C")
+            return
         } else if s.pending_regions.len() > 0 {
             push_history(mut s)
+            flatten_strokes(mut s)
             let regions = s.pending_regions.clone()
             apply_pending(mut s.pixels, s.w, s.h, regions.view_of())
             set_status(mut s, "${regions.len()} región(es) censurada(s)")
@@ -604,14 +1054,15 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
             }
             let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
             push_history(mut s)
-            if s.mode == 2 {
-                censor_pixelate(mut s.pixels, s.w, r, s.strength.to_u64())
+            flatten_strokes(mut s)
+            if s.mode == 3 {
+                censor_pixelate(mut s.pixels, s.w, s.h, r, s.strength.to_u64())
                 set_status(mut s, "región pixelada")
-            } else if s.mode == 3 {
+            } else if s.mode == 4 {
                 censor_blur(mut s.pixels, s.w, s.h, r, s.strength.to_u64())
                 set_status(mut s, "región difuminada")
             } else {
-                censor_black(mut s.pixels, s.w, r)
+                censor_black(mut s.pixels, s.w, s.h, r)
                 set_status(mut s, "región censurada en negro")
             }
         }
@@ -619,7 +1070,7 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
         s.preview_dirty = true
     } else if action == 5 {
         if s.undo_stack.len() > 0 {
-            s.redo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
+            s.redo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h, strokes: s.strokes.clone() })
             let snap = s.undo_stack[s.undo_stack.len() - 1].clone()
             let kept: Vec<Snapshot> = []
             for i in 0..s.undo_stack.len() - 1 { kept.push(s.undo_stack[i].clone()) }
@@ -627,7 +1078,10 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
             s.pixels = snap.pixels.clone()
             s.w = snap.w
             s.h = snap.h
+            s.strokes = snap.strokes.clone()
             s.has_sel = false
+            s.has_free = false
+            s.free_points = []
             s.pending_regions = []
             s.preview_dirty = true
             set_status(mut s, "deshecho")
@@ -636,7 +1090,7 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
         }
     } else if action == 6 {
         if s.redo_stack.len() > 0 {
-            s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
+            s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h, strokes: s.strokes.clone() })
             let snap = s.redo_stack[s.redo_stack.len() - 1].clone()
             let kept: Vec<Snapshot> = []
             for i in 0..s.redo_stack.len() - 1 { kept.push(s.redo_stack[i].clone()) }
@@ -644,7 +1098,10 @@ priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.d
             s.pixels = snap.pixels.clone()
             s.w = snap.w
             s.h = snap.h
+            s.strokes = snap.strokes.clone()
             s.has_sel = false
+            s.has_free = false
+            s.free_points = []
             s.pending_regions = []
             s.preview_dirty = true
             set_status(mut s, "rehecho")

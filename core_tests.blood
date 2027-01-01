@@ -23,7 +23,7 @@ test "recorte devuelve solo la región" {
     let px = sample_rgba()
     let r = region_from_corners(6, 3, 2, 1, 8, 4).unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
     assert r.x == 2 && r.y == 1 && r.w == 4 && r.h == 2
-    let cut = crop_rgba(px.view_of(), 8, r)
+    let cut = crop_rgba(px.view_of(), 8, 4, r)
     assert cut.len() == 4 * 2 * 4
     assert cut[0] == 60u8 && cut[1] == 60u8
     assert region_from_corners(3, 3, 3, 3, 8, 4) is .None
@@ -31,12 +31,12 @@ test "recorte devuelve solo la región" {
 
 test "censura negra y pixelado tapan la región" {
     let px = sample_rgba()
-    censor_black(mut px, 8, Region { x: 1, y: 1, w: 2, h: 2 })
+    censor_black(mut px, 8, 4, Region { x: 1, y: 1, w: 2, h: 2 })
     let off = (1 * 8 + 1) * 4
     assert px[off] == 0u8 && px[off + 1] == 0u8 && px[off + 2] == 0u8 && px[off + 3] == 255u8
     assert px[0] == 0u8 && px[4] == 30u8
     let px2 = sample_rgba()
-    censor_pixelate(mut px2, 8, Region { x: 0, y: 0, w: 8, h: 4 }, 8)
+    censor_pixelate(mut px2, 8, 4, Region { x: 0, y: 0, w: 8, h: 4 }, 8)
     assert px2[0] == px2[28] && px2[1] == px2[29]
 }
 
@@ -92,4 +92,117 @@ test "nombre automático de copia limpia y rutas" {
     assert parent_dir("foto.jpg") == ""
     assert join_path("/a/b", "x.png") == "/a/b/x.png"
     assert join_path("", "x.png") == "x.png"
+}
+
+test "forma libre enmascara fuera del polígono" {
+    let px = sample_rgba()
+    // Triángulo que cubre la esquina superior izquierda de 8x4.
+    let poly: Vec<Pt2> = [Pt2 { x: 0, y: 0 }, Pt2 { x: 7, y: 0 }, Pt2 { x: 0, y: 3 }]
+    assert point_in_polygon(0.5, 0.5, poly.view_of())
+    assert !point_in_polygon(7.5, 3.5, poly.view_of())
+    let (out, w, h) = freeform_crop(px.view_of(), 8, 4, poly.view_of())
+    assert w == 8 && h == 4
+    assert out[3] == 255u8
+    let corner: u64 = (3 * 8 + 7) * 4
+    assert out[corner + 3] == 0u8
+    // Polígono degenerado: copia completa.
+    let (full, fw, fh) = freeform_crop(px.view_of(), 8, 4, [Pt2 { x: 1, y: 1 }])
+    assert fw == 8 && fh == 4 && full.len() == px.len()
+    // Caja envolvente recortada a la imagen.
+    let b = polygon_bounds([Pt2 { x: -5, y: 1 }, Pt2 { x: 20, y: 2 }, Pt2 { x: 3, y: 9 }], 8, 4)
+    assert b is .Some(Region { x: 0, y: 1, w: 8, h: 3 })
+}
+
+test "pluma pinta opaco y resaltador mezcla" {
+    let px = sample_rgba()
+    let pen: Vec<Stroke> = [Stroke {
+        kind: .Pen, r: 255u8, g: 0u8, b: 0u8, thickness: 1,
+        points: [Pt2 { x: 0, y: 0 }, Pt2 { x: 7, y: 0 }],
+    }]
+    apply_strokes(mut px, 8, 4, pen.view_of())
+    assert px[0] == 255u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 255u8
+    assert px[28] == 255u8
+    // Fila 1 intacta con grosor 1.
+    let row1 = (1 * 8 + 0) * 4
+    assert px[row1] == 0u8 && px[row1 + 1] == 60u8
+    let px2 = sample_rgba()
+    let hl: Vec<Stroke> = [Stroke {
+        kind: .Highlight, r: 255u8, g: 235u8, b: 0u8, thickness: 1,
+        points: [Pt2 { x: 0, y: 0 }],
+    }]
+    apply_strokes(mut px2, 8, 4, hl.view_of())
+    // Mezcla: ni el fondo (0,0,128) ni el amarillo puro.
+    assert px2[0] > 0u8 && px2[0] < 255u8
+    assert px2[2] > 0u8 && px2[2] < 128u8
+    assert px2[3] == 255u8
+}
+
+test "borrador quita solo el trazo tocado" {
+    let strokes: Vec<Stroke> = [
+        Stroke { kind: .Pen, r: 255u8, g: 0u8, b: 0u8, thickness: 2,
+            points: [Pt2 { x: 0, y: 0 }, Pt2 { x: 7, y: 0 }] },
+        Stroke { kind: .Pen, r: 0u8, g: 0u8, b: 255u8, thickness: 2,
+            points: [Pt2 { x: 0, y: 3 }, Pt2 { x: 7, y: 3 }] },
+    ]
+    let (kept, removed) = erase_strokes(strokes.view_of(), [Pt2 { x: 4, y: 0 }], 2)
+    assert removed == 1 && kept.len() == 1
+    assert kept[0].b == 255u8
+    let (kept2, removed2) = erase_strokes(strokes.view_of(), [Pt2 { x: 4, y: 1 }], 0)
+    assert removed2 == 0 && kept2.len() == 2
+}
+
+test "regiones fuera de la imagen no leen fuera de rango" {
+    let px = sample_rgba()
+    let out = crop_rgba(px.view_of(), 8, 4, Region { x: 6, y: 3, w: 100, h: 100 })
+    assert out.len() == 2 * 1 * 4
+    assert crop_rgba(px.view_of(), 8, 4, Region { x: 50, y: 50, w: 4, h: 4 }).len() == 0
+    censor_black(mut px, 8, 4, Region { x: 7, y: 3, w: 50, h: 50 })
+    let off = (3 * 8 + 7) * 4
+    assert px[off] == 0u8 && px[off + 3] == 255u8
+    censor_pixelate(mut px, 8, 4, Region { x: 0, y: 0, w: 100, h: 100 }, 4)
+    censor_blur(mut px, 8, 4, Region { x: 0, y: 0, w: 100, h: 100 }, 2)
+    assert clamp_region(Region { x: 8, y: 0, w: 1, h: 1 }, 8, 4) is .None
+}
+
+test "metadatos: png con gama, gif con comentario, webp iccp, bmp v5" {
+    // PNG mínimo con chunk gAMA entre IHDR e IDAT: debe detectarse.
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+        0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+        0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 1u8, 8u8, 6u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 4u8, 103u8, 65u8, 77u8, 65u8,
+        0u8, 0u8, 177u8, 143u8, 0u8, 0u8, 0u8, 0u8]
+    assert has_metadata(png.view_of())
+    // GIF89a 1x1 con extensión de comentario.
+    let gif: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8,
+        1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+        33u8, 254u8, 4u8, 104u8, 111u8, 108u8, 97u8, 0u8, 59u8]
+    assert has_metadata(gif.view_of())
+    // GIF sin extensiones: descriptor + imagen mínima + trailer.
+    let gif2: Vec<u8> = [71u8, 73u8, 70u8, 56u8, 57u8, 97u8,
+        1u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 59u8]
+    assert !has_metadata(gif2.view_of())
+    // WebP con chunk ICCP.
+    let webp: Vec<u8> = [82u8, 73u8, 70u8, 70u8, 16u8, 0u8, 0u8, 0u8,
+        87u8, 69u8, 66u8, 80u8, 73u8, 67u8, 67u8, 80u8,
+        4u8, 0u8, 0u8, 0u8, 1u8, 2u8, 3u8, 4u8]
+    assert has_metadata(webp.view_of())
+    // BMP con cabecera V5 (124 bytes) frente a la clásica (40).
+    let bmp: Vec<u8> = [66u8, 77u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 124u8, 0u8, 0u8, 0u8]
+    assert has_metadata(bmp.view_of())
+    let bmp2: Vec<u8> = [66u8, 77u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 40u8, 0u8, 0u8, 0u8]
+    assert !has_metadata(bmp2.view_of())
+}
+
+test "jpeg con alfa se compone sobre blanco y encode valida tamaños" {
+    let px: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8]
+    let flat = flatten_alpha_white(px.view_of())
+    assert flat[0] == 255u8 && flat[1] == 255u8 && flat[2] == 255u8 && flat[3] == 255u8
+    assert flat[4] == 255u8 && flat[5] == 0u8
+    let jpg = encode_clean(px, 2, 1, true)?
+    assert !has_metadata(jpg.view_of())
+    let bad = try { encode_clean(px, 3, 3, false)?; true } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false }
+    assert !bad
 }

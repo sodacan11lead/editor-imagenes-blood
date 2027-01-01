@@ -20,9 +20,26 @@ pub fn region_from_corners(x0: u64, y0: u64, x1: u64, y1: u64, iw: u64, ih: u64)
     .Some(Region { x: left, y: top, w: right - left, h: bottom - top })
 }
 
-/// Recorta píxeles RGBA (`iw` x `ih`) a `r`. La salida es RGBA nuevo.
-pub fn crop_rgba(pixels: [u8], iw: u64, r: Region) -> Vec<u8> {
+/// Intersecta `r` con la imagen `iw` x `ih`; `.None` si queda vacía.
+/// Todas las operaciones por región pasan por aquí: una región fuera de
+/// la imagen (p. ej. pendiente tras un recorte) nunca lee fuera de rango.
+pub fn clamp_region(r: Region, iw: u64, ih: u64) -> Option<Region> {
+    if r.x >= iw || r.y >= ih || r.w == 0 || r.h == 0 { return .None }
+    .Some(Region {
+        x: r.x,
+        y: r.y,
+        w: std.num.min(r.w, iw - r.x),
+        h: std.num.min(r.h, ih - r.y),
+    })
+}
+
+/// Recorta píxeles RGBA (`iw` x `ih`) a `r` (recortada a la imagen).
+/// La salida es RGBA nuevo; región vacía o fuera devuelve vacío.
+pub fn crop_rgba(pixels: [u8], iw: u64, ih: u64, rect: Region) -> Vec<u8> {
     let out: Vec<u8> = []
+    let c = clamp_region(rect, iw, ih)
+    if c is .None { return move out }
+    let r = c.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
     for row in 0..r.h {
         let start = ((r.y + row) * iw + r.x) * 4
         for i in 0..r.w * 4 {
@@ -33,7 +50,10 @@ pub fn crop_rgba(pixels: [u8], iw: u64, r: Region) -> Vec<u8> {
 }
 
 /// Censura `r` con negro opaco, in situ.
-pub fn censor_black(mut pixels: Vec<u8>, iw: u64, r: Region) {
+pub fn censor_black(mut pixels: Vec<u8>, iw: u64, ih: u64, r_in: Region) {
+    let c = clamp_region(r_in, iw, ih)
+    if c is .None { return }
+    let r = c.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
     for row in 0..r.h {
         for col in 0..r.w {
             let off = ((r.y + row) * iw + r.x + col) * 4
@@ -46,7 +66,10 @@ pub fn censor_black(mut pixels: Vec<u8>, iw: u64, r: Region) {
 }
 
 /// Censura `r` pixelando en bloques de `block` píxeles (color promedio), in situ.
-pub fn censor_pixelate(mut pixels: Vec<u8>, iw: u64, r: Region, block: u64) {
+pub fn censor_pixelate(mut pixels: Vec<u8>, iw: u64, ih: u64, r_in: Region, block: u64) {
+    let c = clamp_region(r_in, iw, ih)
+    if c is .None { return }
+    let r = c.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
     let step = if block == 0 { 16u64 } else { block }
     let by: u64 = 0
     while by < r.h {
@@ -129,7 +152,10 @@ pub fn exif_orientation(bytes: [u8]) -> u64 {
         while pos + 4 <= bytes.len() {
             if bytes[pos] != 255u8 { return 1 }
             let marker = bytes[pos + 1]
+            if marker == 255u8 { pos += 1; continue }
             if marker == 218u8 || marker == 217u8 { return 1 }
+            // Marcadores sin longitud (TEM, RST0-7, SOI): no traen segmento.
+            if marker == 1u8 || (marker >= 208u8 && marker <= 216u8) { pos += 2; continue }
             let seg_len = be16(bytes, pos + 2)
             if seg_len < 2 || pos + 2 + seg_len > bytes.len() { return 1 }
             if marker == 225u8 && seg_len >= 8
@@ -190,18 +216,21 @@ pub fn apply_orientation(pixels: [u8], iw: u64, ih: u64, orientation: u64) -> (V
     (move out, ow, oh)
 }
 
-/// ¿El archivo trae metadatos? JPEG: APP0/APP1/APP2/COM antes del scan.
-/// PNG: chunks de texto/EXIF/tiempo/perfil. WebP: EXIF/XMP. GIF: comentarios.
+/// ¿El archivo trae metadatos? JPEG: cualquier APPn/COM antes del scan.
+/// PNG: cualquier chunk fuera de IHDR/PLTE/tRNS/IDAT/IEND (texto, EXIF,
+/// tiempo, perfil, gama, resolución…). WebP: EXIF/XMP/ICCP. GIF:
+/// comentarios, texto plano o extensiones de aplicación. BMP: cabecera
+/// V4/V5 (perfil de color incrustado).
 pub fn has_metadata(bytes: [u8]) -> bool {
     if bytes.len() >= 4 && bytes[0] == 255u8 && bytes[1] == 216u8 {
         let pos: u64 = 2
         while pos + 4 <= bytes.len() {
             if bytes[pos] != 255u8 { return false }
             let marker = bytes[pos + 1]
+            if marker == 255u8 { pos += 1; continue }
             if marker == 218u8 || marker == 217u8 { return false }
-            if marker == 224u8 || marker == 225u8 || marker == 226u8 || marker == 254u8 {
-                return true
-            }
+            if marker == 1u8 || (marker >= 208u8 && marker <= 216u8) { pos += 2; continue }
+            if (marker >= 224u8 && marker <= 239u8) || marker == 254u8 { return true }
             let seg_len = be16(bytes, pos + 2)
             if seg_len < 2 { return false }
             pos += 2 + seg_len
@@ -212,17 +241,14 @@ pub fn has_metadata(bytes: [u8]) -> bool {
         let pos: u64 = 8
         while pos + 12 <= bytes.len() {
             let chunk_len = be32(bytes, pos)
-            let a = bytes[pos + 4]
-            let b = bytes[pos + 5]
-            let c = bytes[pos + 6]
-            let d = bytes[pos + 7]
-            let is_text = (a == 116u8 && b == 69u8 && c == 88u8 && d == 116u8)
-                || (a == 105u8 && b == 84u8 && c == 88u8 && d == 116u8)
-                || (a == 122u8 && b == 84u8 && c == 88u8 && d == 116u8)
-            let is_exif = a == 101u8 && b == 88u8 && c == 73u8 && d == 102u8
-            let is_time = a == 116u8 && b == 73u8 && c == 77u8 && d == 69u8
-            let is_iccp = a == 105u8 && b == 67u8 && c == 67u8 && d == 80u8
-            if is_text || is_exif || is_time || is_iccp { return true }
+            let tag = bytes[pos + 4..pos + 8]
+            let is_ihdr = tag[0] == 73u8 && tag[1] == 72u8 && tag[2] == 68u8 && tag[3] == 82u8
+            let is_plte = tag[0] == 80u8 && tag[1] == 76u8 && tag[2] == 84u8 && tag[3] == 69u8
+            let is_trns = tag[0] == 116u8 && tag[1] == 82u8 && tag[2] == 78u8 && tag[3] == 83u8
+            let is_idat = tag[0] == 73u8 && tag[1] == 68u8 && tag[2] == 65u8 && tag[3] == 84u8
+            let is_iend = tag[0] == 73u8 && tag[1] == 69u8 && tag[2] == 78u8 && tag[3] == 68u8
+            if !is_ihdr && !is_plte && !is_trns && !is_idat && !is_iend { return true }
+            if is_iend { return false }
             if pos + 12 + chunk_len > bytes.len() { return false }
             pos += 12 + chunk_len
         }
@@ -233,11 +259,68 @@ pub fn has_metadata(bytes: [u8]) -> bool {
         while pos + 8 <= bytes.len() {
             let chunk_len = bytes[pos + 4].to_u64() + bytes[pos + 5].to_u64() * 256
                 + bytes[pos + 6].to_u64() * 65536 + bytes[pos + 7].to_u64() * 16777216
-            let is_exif = bytes[pos] == 69u8 && bytes[pos + 1] == 88u8
-            let is_xmp = bytes[pos] == 88u8 && bytes[pos + 1] == 77u8
-            if is_exif || is_xmp { return true }
+            let a = bytes[pos]
+            let b = bytes[pos + 1]
+            let c = bytes[pos + 2]
+            let d = bytes[pos + 3]
+            let is_exif = a == 69u8 && b == 88u8 && c == 73u8 && d == 70u8
+            let is_xmp = a == 88u8 && b == 77u8 && c == 80u8 && d == 32u8
+            let is_iccp = a == 73u8 && b == 67u8 && c == 67u8 && d == 80u8
+            if is_exif || is_xmp || is_iccp { return true }
             pos += 8 + chunk_len + (chunk_len % 2)
         }
+        return false
+    }
+    if bytes.len() >= 13 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 {
+        // GIF: cabecera 6 + descriptor 7 (+ tabla global si la hay).
+        let packed = bytes[10]
+        let pos: u64 = 13
+        if packed >= 128u8 {
+            let gct = 3u64 * (1u64 << ((packed % 8u8).to_u64() + 1))
+            pos += gct
+        }
+        while pos < bytes.len() {
+            let block = bytes[pos]
+            if block == 59u8 { return false }
+            if block == 33u8 {
+                if pos + 1 >= bytes.len() { return false }
+                let label = bytes[pos + 1]
+                // Comentario, texto plano y aplicación: metadatos.
+                if label == 254u8 || label == 1u8 || label == 255u8 { return true }
+                pos += 2
+                // Sub-bloques hasta el terminador 0.
+                while pos < bytes.len() {
+                    let n = bytes[pos].to_u64()
+                    pos += 1
+                    if n == 0 { break }
+                    pos += n
+                }
+                continue
+            }
+            if block == 44u8 {
+                if pos + 10 > bytes.len() { return false }
+                let ipacked = bytes[pos + 9]
+                pos += 10
+                if ipacked >= 128u8 {
+                    pos += 3u64 * (1u64 << ((ipacked % 8u8).to_u64() + 1))
+                }
+                pos += 1
+                while pos < bytes.len() {
+                    let n = bytes[pos].to_u64()
+                    pos += 1
+                    if n == 0 { break }
+                    pos += n
+                }
+                continue
+            }
+            return false
+        }
+        return false
+    }
+    if bytes.len() >= 18 && bytes[0] == 66u8 && bytes[1] == 77u8 {
+        let dib = bytes[14].to_u64() + bytes[15].to_u64() * 256
+            + bytes[16].to_u64() * 65536 + bytes[17].to_u64() * 16777216
+        return dib >= 108
     }
     false
 }
@@ -247,14 +330,41 @@ pub fn has_metadata(bytes: [u8]) -> bool {
 pub fn load_clean(bytes: [u8]) -> (Vec<u8>, u64, u64) fails { image.Error } {
     let orientation = exif_orientation(bytes)
     let img = image.decode(bytes, image.Caps.default())?
+    if img.w == 0u32 || img.h == 0u32
+        || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 {
+        fail .Malformed
+    }
     apply_orientation(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), orientation)
 }
 
 /// Codifica a PNG o JPEG (según `jpeg`) desde píxeles: el archivo nace sin
 /// EXIF, GPS, miniaturas, comentarios ni perfiles, porque nunca se copiaron.
 pub fn encode_clean(pixels: Vec<u8>, w: u64, h: u64, jpeg: bool) -> Vec<u8> fails { image.Error } {
-    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: pixels.clone() }
+    if w == 0 || h == 0 || w > 4294967295 || h > 4294967295
+        || pixels.len() != w * h * 4 {
+        fail .Malformed
+    }
+    // JPEG no tiene alfa: se compone sobre blanco (la forma libre deja
+    // transparente fuera del trazo; en JPEG eso se ve blanco, no negro).
+    let flat = if jpeg { flatten_alpha_white(pixels.view_of()) } else { pixels.clone() }
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: flat }
     if jpeg { strip_jpeg_headers(move image.jpeg_encode_420(img, 92u32)?) } else { image.png_encode(img)? }
+}
+
+/// Compone RGBA sobre fondo blanco y deja alfa opaco.
+pub fn flatten_alpha_white(pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 4 <= pixels.len() {
+        let a = pixels[i + 3].to_u64()
+        for c in 0..3u64 {
+            let v = pixels[i + c].to_u64()
+            out.push(((v * a + 255 * (255 - a)) / 255).to_u8())
+        }
+        out.push(255u8)
+        i += 4
+    }
+    move out
 }
 
 /// Quita segmentos APPn/COM de un JPEG recién codificado (p. ej. la cabecera
@@ -266,9 +376,16 @@ pub fn strip_jpeg_headers(move bytes: Vec<u8>) -> Vec<u8> {
     while pos + 4 <= bytes.len() {
         if bytes[pos] != 255u8 { break }
         let marker = bytes[pos + 1]
+        if marker == 255u8 { pos += 1; continue }
         if marker == 218u8 {
             for i in pos..bytes.len() { out.push(bytes[i]) }
             return move out
+        }
+        if marker == 1u8 || (marker >= 208u8 && marker <= 216u8) {
+            out.push(bytes[pos])
+            out.push(marker)
+            pos += 2
+            continue
         }
         let seg_len = be16(bytes.view_of(), pos + 2)
         if seg_len < 2 || pos + 2 + seg_len > bytes.len() { break }
@@ -278,7 +395,10 @@ pub fn strip_jpeg_headers(move bytes: Vec<u8>) -> Vec<u8> {
         }
         pos += 2 + seg_len
     }
-    move bytes
+    // Si el parseo se corta, se conserva lo ya limpio más el resto tal
+    // cual; nunca se devuelve el original con sus segmentos APPn.
+    for i in pos..bytes.len() { out.push(bytes[i]) }
+    move out
 }
 
 /// Tipo de censura para una región pendiente.
@@ -298,8 +418,8 @@ pub fn apply_pending(mut pixels: Vec<u8>, iw: u64, ih: u64, pending: [PendingReg
     for i in 0..pending.len() {
         let p = pending[i]
         match p.kind {
-            .Black => censor_black(mut pixels, iw, p.rect)
-            .Pixelate => censor_pixelate(mut pixels, iw, p.rect, p.strength)
+            .Black => censor_black(mut pixels, iw, ih, p.rect)
+            .Pixelate => censor_pixelate(mut pixels, iw, ih, p.rect, p.strength)
             .Blur => censor_blur(mut pixels, iw, ih, p.rect, p.strength)
         }
     }
@@ -308,9 +428,11 @@ pub fn apply_pending(mut pixels: Vec<u8>, iw: u64, ih: u64, pending: [PendingReg
 /// Censura `r` con desenfoque gaussiano separable de radio `radius`
 /// (sigma ≈ radius/2), in situ. Solo se escribe dentro de `r`; el
 /// muestreo lee también fuera de `r` para que el borde no deje halo.
-pub fn censor_blur(mut pixels: Vec<u8>, iw: u64, ih: u64, r: Region, radius: u64) {
+pub fn censor_blur(mut pixels: Vec<u8>, iw: u64, ih: u64, r_in: Region, radius: u64) {
     let rad = if radius == 0 { 12u64 } else { radius }
-    if iw == 0 || ih == 0 || r.w == 0 || r.h == 0 { return }
+    let c = clamp_region(r_in, iw, ih)
+    if c is .None { return }
+    let r = c.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
     // Kernel gaussiano discreto con pesos enteros (exp aprox. por tabla
     // de coseno no: se usa 2^-((d/sigma)^2) vía desplazamientos no es
     // viable; pesos = (rad+1-|d|)^2 da una campana suave tipo gaussiana).
@@ -413,4 +535,215 @@ pub fn join_path(dir: str, name: str) -> str {
     let last = bs[dir.len() - 1]
     if last == 47u8 || last == 92u8 { return "${dir}${name}" }
     if dir.contains("\\") { "${dir}\\${name}" } else { "${dir}/${name}" }
+}
+
+// --- Funciones tipo Snipping Tool (Windows 10) sobre la imagen abierta ---
+// Forma libre, pluma, resaltador y borrador de anotaciones. La captura de
+// pantalla (ventana/pantalla completa y retraso) no aplica: el editor
+// trabaja sobre una imagen ya abierta.
+
+/// Punto en píxeles de imagen (con signo para trazos en el borde).
+@derive(Copy, Eq, Show)
+pub struct Pt2 {
+    pub x: i64
+    pub y: i64
+}
+
+/// Caja envolvente de un polígono, recortada a la imagen.
+pub fn polygon_bounds(poly: [Pt2], iw: u64, ih: u64) -> Option<Region> {
+    if poly.len() == 0 || iw == 0 || ih == 0 { return .None }
+    let min_x = poly[0].x
+    let min_y = poly[0].y
+    let max_x = poly[0].x
+    let max_y = poly[0].y
+    for i in 1..poly.len() {
+        if poly[i].x < min_x { min_x = poly[i].x }
+        if poly[i].y < min_y { min_y = poly[i].y }
+        if poly[i].x > max_x { max_x = poly[i].x }
+        if poly[i].y > max_y { max_y = poly[i].y }
+    }
+    let x0 = if min_x < 0 { 0u64 } else { min_x.to_u64() }
+    let y0 = if min_y < 0 { 0u64 } else { min_y.to_u64() }
+    let x1 = if max_x < 0 { 0u64 } else { std.num.min(iw, max_x.to_u64() + 1) }
+    let y1 = if max_y < 0 { 0u64 } else { std.num.min(ih, max_y.to_u64() + 1) }
+    if x1 <= x0 || y1 <= y0 { return .None }
+    .Some(Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// ¿El punto (px, py) cae dentro del polígono? Rayo horizontal (par/impar).
+pub fn point_in_polygon(px: f64, py: f64, poly: [Pt2]) -> bool {
+    if poly.len() < 3 { return false }
+    let inside = false
+    let j = poly.len() - 1
+    for i in 0..poly.len() {
+        let xi = poly[i].x.to_f64()
+        let yi = poly[i].y.to_f64()
+        let xj = poly[j].x.to_f64()
+        let yj = poly[j].y.to_f64()
+        if (yi > py) != (yj > py) {
+            let x_cross = xi + (py - yi) * (xj - xi) / (yj - yi)
+            if px < x_cross { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+/// Recorte de forma libre: caja envolvente del trazo cerrado, con
+/// transparente (0,0,0,0) fuera del polígono. Con menos de 3 puntos o
+/// sin área devuelve una copia de la imagen completa.
+pub fn freeform_crop(pixels: [u8], iw: u64, ih: u64, poly: [Pt2]) -> (Vec<u8>, u64, u64) {
+    let bounds = polygon_bounds(poly, iw, ih)
+    if poly.len() < 3 || bounds is .None {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (move copy, iw, ih)
+    }
+    let r = bounds.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
+    let out: Vec<u8> = []
+    for row in 0..r.h {
+        for col in 0..r.w {
+            let x = r.x + col
+            let y = r.y + row
+            if point_in_polygon(x.to_f64() + 0.5, y.to_f64() + 0.5, poly) {
+                let off = (y * iw + x) * 4
+                out.push(pixels[off])
+                out.push(pixels[off + 1])
+                out.push(pixels[off + 2])
+                out.push(pixels[off + 3])
+            } else {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            }
+        }
+    }
+    (move out, r.w, r.h)
+}
+
+/// Tipo de anotación: pluma opaca o resaltador translúcido.
+@derive(Copy, Eq, Show)
+pub enum StrokeKind { Pen, Highlight }
+
+/// Trazo de anotación en coordenadas de imagen. Vive en una capa sobre
+/// la imagen: el borrador quita trazos enteros y al guardar/copiar se
+/// compone sobre los píxeles (y sigue sin metadatos, como todo guardado).
+pub struct Stroke {
+    pub kind: StrokeKind
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub thickness: u64
+    pub points: Vec<Pt2>
+}
+
+/// Alfa con el que se compone cada tipo de trazo.
+pub fn stroke_alpha(kind: StrokeKind) -> u64 {
+    match kind {
+        .Pen => 255
+        .Highlight => 96
+    }
+}
+
+priv fn blend_at(mut pixels: Vec<u8>, off: u64, r: u8, g: u8, b: u8, alpha: u64) {
+    let a = std.num.min(alpha, 255)
+    let dst_a = pixels[off + 3].to_u64()
+    // Composición source-over con alfa destino: el resultado conserva
+    // cobertura si el fondo era transparente (forma libre + pluma).
+    let out_a = a + dst_a * (255 - a) / 255
+    if out_a == 0 { return }
+    let src = [r, g, b]
+    for c in 0..3u64 {
+        let s = src[c].to_u64()
+        let d = pixels[off + c].to_u64()
+        let v = (s * a * 255 + d * dst_a * (255 - a)) / (out_a * 255)
+        pixels[off + c] = std.num.min(v, 255).to_u8()
+    }
+    pixels[off + 3] = out_a.to_u8()
+}
+
+priv fn stamp_disc(mut pixels: Vec<u8>, iw: u64, ih: u64, cx: i64, cy: i64, radius: f64, r: u8, g: u8, b: u8, alpha: u64) {
+    let reach = (radius + 0.5).to_i64()
+    let dy = -reach
+    while dy <= reach {
+        let dx = -reach
+        while dx <= reach {
+            let dist2 = (dx * dx + dy * dy).to_f64()
+            if dist2 <= radius * radius {
+                let x = cx + dx
+                let y = cy + dy
+                if x >= 0 && y >= 0 && x.to_u64() < iw && y.to_u64() < ih {
+                    blend_at(mut pixels, (y.to_u64() * iw + x.to_u64()) * 4, r, g, b, alpha)
+                }
+            }
+            dx += 1
+        }
+        dy += 1
+    }
+}
+
+/// Dibuja una polilínea con pincel redondo de `thickness` px, mezclando
+/// con `alpha` (255 pluma, ~96 resaltador), in situ.
+pub fn draw_polyline(mut pixels: Vec<u8>, iw: u64, ih: u64, points: [Pt2], thickness: u64, r: u8, g: u8, b: u8, alpha: u64) {
+    if points.len() == 0 || iw == 0 || ih == 0 { return }
+    let thick = if thickness == 0 { 1u64 } else { thickness }
+    let radius = thick.to_f64() / 2.0
+    if points.len() == 1 {
+        stamp_disc(mut pixels, iw, ih, points[0].x, points[0].y, radius, r, g, b, alpha)
+        return
+    }
+    let step = std.f64.max(1.0, radius)
+    for i in 1..points.len() {
+        let p0 = points[i - 1]
+        let p1 = points[i]
+        let dx = (p1.x - p0.x).to_f64()
+        let dy = (p1.y - p0.y).to_f64()
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        let steps = std.f64.max(1.0, len / step).to_u64()
+        for s in 0..=steps {
+            let t = s.to_f64() / steps.to_f64()
+            let cx = (p0.x.to_f64() + dx * t + 0.5).to_i64()
+            let cy = (p0.y.to_f64() + dy * t + 0.5).to_i64()
+            stamp_disc(mut pixels, iw, ih, cx, cy, radius, r, g, b, alpha)
+        }
+    }
+}
+
+/// Compone todos los trazos sobre los píxeles, en orden, in situ.
+pub fn apply_strokes(mut pixels: Vec<u8>, iw: u64, ih: u64, strokes: [Stroke]) {
+    for i in 0..strokes.len() {
+        let s = strokes[i]
+        draw_polyline(mut pixels, iw, ih, s.points.view_of(), s.thickness, s.r, s.g, s.b, stroke_alpha(s.kind))
+    }
+}
+
+/// Borrador de Snipping Tool: quita los trazos que el camino del
+/// borrador toca (distancia <= radio + medio grosor del trazo).
+/// Devuelve (trazos que quedan, cuántos se quitaron).
+pub fn erase_strokes(strokes: [Stroke], path: [Pt2], radius: u64) -> (Vec<Stroke>, u64) {
+    let kept: Vec<Stroke> = []
+    let removed: u64 = 0
+    for i in 0..strokes.len() {
+        let s = strokes[i]
+        let reach = radius.to_f64() + s.thickness.to_f64() / 2.0
+        let hit = false
+        for p in 0..path.len() {
+            if hit { break }
+            for q in 0..s.points.len() {
+                let dx = (path[p].x - s.points[q].x).to_f64()
+                let dy = (path[p].y - s.points[q].y).to_f64()
+                if dx * dx + dy * dy <= reach * reach { hit = true; break }
+            }
+        }
+        if hit {
+            removed += 1
+        } else {
+            kept.push(Stroke {
+                kind: s.kind, r: s.r, g: s.g, b: s.b,
+                thickness: s.thickness, points: s.points.clone(),
+            })
+        }
+    }
+    (move kept, removed)
 }
