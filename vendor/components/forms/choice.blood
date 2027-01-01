@@ -1,0 +1,137 @@
+/// Boolean controls share one named native action and a paint-only indicator.
+namespace hero
+
+/// Boolean control options.
+@derive(Copy)
+pub struct Choice {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: hero.core.Interaction = .Rest
+    /// Checked fill, default Accent.
+    pub color: hero.core.Color = .Accent
+    /// Control density, default Md.
+    pub size: hero.core.Size = .Md
+    /// Keep the label accessible but suppress interaction. Default false.
+    pub disabled: bool = false
+    /// Announce an invalid selection. Default false.
+    pub invalid: bool = false
+    /// Mixed checkbox state, default false.
+    pub mixed: bool = false
+    /// Visually hide the label while keeping its accessible name. Default false.
+    pub compact: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum ChoiceKind { Switch, Checkbox, Radio }
+
+priv fn choice_indicator<Msg>(mut v: ui.View<Msg>, owner: ui.Id, t: hero.theme.Theme, spec: Choice, kind: ChoiceKind, checked: bool, w: f32, h: f32) {
+    let c = t.role(if spec.invalid { .Danger } else { spec.color })
+    let switch = kind == .Switch
+    let fill = if checked || spec.mixed { c.color } else if switch { t.default } else { t.field }
+    let outline = if !checked && !spec.mixed && (!switch || spec.invalid) { t.border_width * 1.5 } else { 0.0 }
+    let preview = match spec.preview {
+        .Hover => hero.core.mix_oklab(fill, t.foreground, 0.08)
+        .Pressed => hero.core.mix_oklab(fill, t.foreground, 0.15)
+        _ => fill
+    }
+    let track = ui.Style {
+        radius: if kind == .Checkbox { t.radius * 0.75 } else { h * 0.5 }, focus_for: owner
+        bg: .Some(ink(preview)), border: .Some(ink(if spec.invalid { t.danger } else { t.border })), border_w: outline
+        transition: .Curve(motion.SWIFT.enter), opacity: opacity(t, spec.disabled)
+    }
+    v.row("track", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: if switch { .Start } else { .Center }, style: v.style(track) }) { mut v =>
+        if switch {
+            let at = v.spring("position", if checked { w - h } else { 0.0 }, motion.SWIFT)
+            v.spacer("lead", .Fixed(at + 2.0), .Hug)
+            let thumb = ui.Style { corners: .Circle, bg: .Some(ink(hero.core.rgba32(0xffffffff))), shadow_blur: 2.0, shadow_alpha: 0.18, shadow_dy: 1.0 }
+            v.rect("thumb", square(h - 4.0, v.style(thumb)))
+        } else if kind == .Radio {
+            if checked { v.rect("dot", square(h * 0.48, v.style(rounded(c.foreground)))) }
+        } else if checked || spec.mixed {
+            hero_icon(mut v, "mark", if spec.mixed { .Minus } else { .Check }, h - 4.0, c.foreground, "")
+        }
+    }
+}
+
+priv fn choice<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: hero.theme.Theme, spec: Choice, kind: ChoiceKind, move change: Msg, bind: (mut ui.View<Msg>) -> ()) {
+    let switch = kind == .Switch
+    let h = control_height(spec.size) - (if switch { 16.0 } else { 18.0 })
+    let w = if switch { 2.0 * h } else { h }
+    let height = std.f32.max(h, 24.0)
+    let face = font(control_font(t, spec.size), ui.FACE_MEDIUM)
+    let extra = if spec.compact { 0.0 } else { v.measure_text(label, face) + 10.0 }
+    let width: ui.Sizing = .Fixed(w + extra)
+    v.stack(key, ui.Box { w: width, h: .Fixed(height) }) { mut v =>
+        let owner = v.scope_id().child("action")
+        let label_color = if spec.compact { clear() } else if spec.invalid { t.danger } else { t.foreground }
+        let style = ui.Style {
+            font: face, text_trim: .Cap, bg: .Some(ui.Color.clear()), text_align: .Some(.Left), color: .Some(ink(label_color))
+            pad: ui.Insets { left: if spec.compact { 0.0 } else { w + 9.0 }, top: 0.0, bottom: 0.0, right: 0.0 }
+            opacity: opacity(t, spec.disabled)
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(style), move change)
+        bind(mut v)
+        let flags = field_flags(spec.disabled, spec.invalid)
+        if kind == .Radio {
+            let selected = if checked { ui.CHECKED | ui.SELECTED } else { 0u8 }
+            v.describe(flags | ui.SELECTABLE | selected, "Radio option")
+        } else {
+            // Both native hosts map Blood's Switch to their check-box control type.
+            // A mixed check box uses the exact lowercase ABI sentinel with CHECKED unset.
+            let mixed = kind == .Checkbox && spec.mixed
+            let on = checked && !mixed
+            v.describe_switch(on)
+            let value = if mixed { "mixed" } else if !switch { "" } else if on { "On" } else { "Off" }
+            v.describe(flags | (if on { ui.CHECKED } else { 0u8 }), value)
+        }
+        v.row("indicator", ui.Box { w: width, h: .Fill, align: .Center }) { mut v =>
+            v.decorative()
+            choice_indicator(mut v, owner, t, spec, kind, checked, w, h)
+        }
+    }
+}
+
+/// Controlled switch. The model owns checked state, the view owns thumb velocity.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: hero.theme.Theme, spec: Choice, move change: Msg) {
+    choice(mut v, key, label, checked, t, spec, .Switch, move change) { mut _v => () }
+}
+
+/// Controlled checkbox with a separately announced mixed state.
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: hero.theme.Theme, spec: Choice, move change: Msg) {
+    choice(mut v, key, label, checked, t, spec, .Checkbox, move change) { mut _v => () }
+}
+
+/// A single-selection group with wrapping arrow navigation and a controlled active index.
+pub fn radio_group<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], selected: u64, t: hero.theme.Theme, spec: Choice, send: (Navigation) -> Msg) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        let parent = v.scope_id()
+        let secondary = v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        for i in 0..items.len() {
+            let item = items[i]
+            let disabled = spec.disabled || item.disabled
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                choice(mut v, "control", item.label, i == selected, t, Choice { disabled, ..spec }, .Radio, send(navigation_target(parent, i, true))) { mut v =>
+                    if !disabled { rove(mut v, parent, items, i, true, send) }
+                }
+                if !item.detail.is_empty() {
+                    v.row("indent", ui.Box { pad: ui.Insets { left: 28.0 } }) { mut v => v.text("detail", item.detail, secondary) }
+                }
+            }
+        }
+    }
+}
+
+/// Multi-select checkboxes using stable-key membership, including disabled options.
+pub fn checkbox_group<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], selected: hero.core.SelectedKeys, t: hero.theme.Theme, spec: Choice, send: (u64) -> Msg) {
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        let secondary = v.style(label_style(t.muted, t.font_xs, ui.FACE_REGULAR))
+        for i in 0..items.len() {
+            let item = items[i]
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                checkbox(mut v, "control", item.label, selected.contains(item.key), t, Choice { disabled: spec.disabled || item.disabled, ..spec }, send(i))
+                if !item.detail.is_empty() {
+                    v.row("indent", ui.Box { pad: ui.Insets { left: 28.0 } }) { mut v => v.text("detail", item.detail, secondary) }
+                }
+            }
+        }
+    }
+}

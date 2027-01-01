@@ -1,0 +1,11 @@
+#!/bin/sh
+exec python3 -c '
+import os,sys
+args=sys.argv[1:]
+extra=[] if any("windows" in a for a in args) else ["-fgnu-inline-asm","-DUI_LINUX_HAS_WGPU=1"]
+if "--" in args:
+    i=args.index("--"); args[i:i]=extra
+else:
+    args=extra+args
+os.execv("/usr/local/bin/clang",["clang"]+args)
+' "$@"

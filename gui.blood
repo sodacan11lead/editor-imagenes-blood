@@ -1,0 +1,732 @@
+namespace editor_imagenes_blood
+
+// Editor de imágenes en Blood: abrir, recortar, censurar y guardar siempre
+// sin metadatos ni EXIF. GUI BloodHeroUI tema Blood Red oscuro, Inter,
+// principios HIG. Zoom/pan sobre el lienzo, varias regiones de censura
+// pendientes, historial deshacer/rehacer, diálogo de archivos nativo
+// (ui.desktop en Windows/macOS; zenity/kdialog en Linux) y estado breve.
+
+priv const WIN_W: f32 = 1040.0
+priv const WIN_H: f32 = 980.0
+priv const VIEW_W: f32 = 944.0
+priv const VIEW_H: f32 = 352.0
+
+pub enum Msg {
+    PathChanged(str),
+    OpenPath,
+    OpenDialog,
+    PasteFiles,
+    SavePng,
+    SaveJpeg,
+    Mode(u64),
+    Strength(f32),
+    AddPending,
+    RemovePending(u64),
+    ClearPending,
+    Apply,
+    Undo,
+    Redo,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    Wheel(f32, f32, f32),
+    Drag(ui.DragEvent),
+    DismissStatus,
+}
+
+pub struct Snapshot {
+    pub pixels: Vec<u8> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+pub struct State {
+    pub theme: hero.theme.Theme
+    pub path: str = ""
+    pub last_dir: str = ""
+    pub pixels: Vec<u8> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub mode: u64 = 1
+    pub strength: f32 = 16.0
+    pub has_sel: bool = false
+    pub sx0: f32 = 0.0
+    pub sy0: f32 = 0.0
+    pub sx1: f32 = 0.0
+    pub sy1: f32 = 0.0
+    pub pending_regions: Vec<PendingRegion> = []
+    pub undo_stack: Vec<Snapshot> = []
+    pub redo_stack: Vec<Snapshot> = []
+    pub zoom: f32 = 1.0
+    pub anchor_x: f32 = 0.5
+    pub anchor_y: f32 = 0.5
+    pub pan_start_x: f32 = 0.5
+    pub pan_start_y: f32 = 0.5
+    pub status: str = ""
+    pub status_ttl: u64 = 0
+    pub pending: u64 = 0
+    pub preview_dirty: bool = false
+}
+
+priv fn set_status(mut s: State, text: str) {
+    s.status = text.clone()
+    s.status_ttl = 420
+}
+
+// Tamaño de ajuste a ventana (sin ampliar imágenes chicas).
+priv fn fit_size(s: State) -> (f32, f32) {
+    if s.w == 0 || s.h == 0 { return (VIEW_W, VIEW_H) }
+    let scale_w = VIEW_W / s.w.to_f32()
+    let scale_h = VIEW_H / s.h.to_f32()
+    let scale = if scale_w < scale_h { scale_w } else { scale_h }
+    let capped = if scale > 1.0 { 1.0 } else { scale }
+    (s.w.to_f32() * capped, s.h.to_f32() * capped)
+}
+
+// Rect presentado de la imagen dentro del escenario (zoom + pan).
+priv fn img_rect(s: State) -> (f32, f32, f32, f32) {
+    let (dw, dh) = fit_size(s)
+    let ox = (VIEW_W - dw) / 2.0
+    let oy = (VIEW_H - dh) / 2.0
+    let x = ox + dw * s.anchor_x * (1.0 - s.zoom)
+    let y = oy + dh * s.anchor_y * (1.0 - s.zoom)
+    (x, y, dw * s.zoom, dh * s.zoom)
+}
+
+priv fn zoom_percent(s: State) -> u64 {
+    if s.w == 0 { return 100 }
+    let (dw, _) = fit_size(s)
+    let fit_scale = dw / s.w.to_f32()
+    (fit_scale * s.zoom * 100.0 + 0.5).to_u64()
+}
+
+priv fn kind_label(kind: CensorKind) -> str {
+    match kind {
+        .Black => "Negro"
+        .Pixelate => "Pixel"
+        .Blur => "Difuminado"
+    }
+}
+
+priv fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = s.theme
+    let (dw, dh) = fit_size(s)
+    let (ix, iy, iw2, ih2) = img_rect(s)
+    let sel_x = ix + std.f32.min(s.sx0, s.sx1) * iw2
+    let sel_y = iy + std.f32.min(s.sy0, s.sy1) * ih2
+    let sel_w = std.f32.abs(s.sx1 - s.sx0) * iw2
+    let sel_h = std.f32.abs(s.sy1 - s.sy0) * ih2
+    let has_sel = s.has_sel
+    let sel_ink = hero.ink(t.danger)
+    let pend_ink = hero.ink(t.warning)
+    let regions = s.pending_regions.clone()
+    let img_w = s.w
+    let img_h = s.h
+    let hint = if has_sel && s.w > 0 {
+        let rw = (std.f32.abs(s.sx1 - s.sx0) * s.w.to_f32()).to_u64()
+        let rh = (std.f32.abs(s.sy1 - s.sy0) * s.h.to_f32()).to_u64()
+        "Selección de ${rw} × ${rh} px · rueda para zoom · modo Mover para desplazar"
+    } else if s.pending_regions.len() > 0 {
+        "${s.pending_regions.len()} región(es) pendiente(s): pulsa Aplicar o sigue añadiendo."
+    } else if s.w > 0 {
+        "Arrastra sobre la imagen para seleccionar. Rueda: zoom. Ctrl+Z: deshacer."
+    } else {
+        "Abre una imagen para empezar. Al abrir se descartan sus metadatos."
+    }
+    hero.page(mut v, "page", t) { mut v =>
+        // Atajos globales (Ctrl llega como cmd en Windows/Linux y macOS).
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Undo)
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Redo)
+        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Redo)
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .OpenDialog)
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .SavePng)
+        v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .PasteFiles)
+        v.key(.Char { ch: 'c' }, ui.Mods {}, .Mode(0))
+        v.key(.Char { ch: 'b' }, ui.Mods {}, .Mode(1))
+        v.key(.Char { ch: 'p' }, ui.Mods {}, .Mode(2))
+        v.key(.Char { ch: 'd' }, ui.Mods {}, .Mode(3))
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .Mode(4))
+        v.key(.Char { ch: '=' }, ui.Mods {}, .ZoomIn)
+        v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .ZoomIn)
+        v.key(.Char { ch: '-' }, ui.Mods {}, .ZoomOut)
+        v.key(.Char { ch: '0' }, ui.Mods {}, .ZoomFit)
+        v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            v.row("head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                v.col("titles", ui.Box { gap: 4.0 }) { mut v =>
+                    hero.heading(mut v, "title", "Editor de imágenes", t, .H2)
+                    hero.text(mut v, "subtitle", "Recorta, censura y guarda siempre sin metadatos ni EXIF.", t, hero.Text { muted: true, size: t.font_sm, width: .Fixed(560.0) })
+                }
+                v.spacer("space", .Fill, .Hug)
+                v.col("tag-wrap", ui.Box { w: .Hug }) { mut v =>
+                    hero.chip(mut v, "tag", "sin metadatos · sin exif", t, hero.Chip { color: .Danger, icon: .Some(.ShieldCheck) })
+                }
+            }
+            v.row("open-row", ui.Box { gap: 12.0, align: .End }) { mut v =>
+                hero.field(mut v, "path-field", "Imagen", false, t) { mut v =>
+                    hero.input(mut v, "path", "ruta de la imagen o usa Abrir… (Ctrl+O)", s.path.clone(), t, hero.Input { secondary: true, icon: .Some(.Image), width: .Fixed(700.0) }) { move next => .PathChanged(move next) }
+                }
+                hero.button(mut v, "open-path", "Abrir ruta", t, hero.Button { variant: .Secondary, icon: .Some(.FolderOpen) }, .OpenPath)
+                hero.button(mut v, "open-dialog", "Abrir…", t, hero.Button { icon: .Some(.FolderOpen) }, .OpenDialog)
+            }
+            hero.card(mut v, "canvas-card", t, hero.Card { padding: 16.0, gap: 12.0 }) { mut v =>
+                v.row("zoom-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    hero.text(mut v, "zoom-label", if s.w > 0 { "${s.w} × ${s.h} px" } else { "Sin imagen" }, t, hero.Text { muted: true, size: t.font_sm })
+                    v.spacer("zoom-space", .Fill, .Hug)
+                    hero.button(mut v, "zoom-out", "−", t, hero.Button { variant: .Ghost, icon: .Some(.ZoomOut), disabled: s.w == 0 }, .ZoomOut)
+                    hero.text(mut v, "zoom-pct", "${zoom_percent(s)}%", t, hero.Text { size: t.font_sm, face: ui.FACE_MEDIUM, width: .Fixed(56.0) })
+                    hero.button(mut v, "zoom-in", "+", t, hero.Button { variant: .Ghost, icon: .Some(.ZoomIn), disabled: s.w == 0 }, .ZoomIn)
+                    hero.button(mut v, "zoom-fit", "Ajustar", t, hero.Button { variant: .Secondary, icon: .Some(.Maximize), disabled: s.w == 0 }, .ZoomFit)
+                }
+                v.row("stage-row", ui.Box { w: .Fill, justify: .Center }) { mut v =>
+                    v.stack("stage", ui.Box { w: .Fixed(VIEW_W), h: .Fixed(VIEW_H), style: v.style(ui.Style { clip_children: true, radius: 12.0, bg: .Some(hero.ink(t.background)), border_w: 1.0, border: .Some(hero.ink(t.border)) }) }) { mut v =>
+                        if s.w > 0 {
+                            let img_style = v.style(ui.Style { scale: s.zoom, anchor_x: s.anchor_x, anchor_y: s.anchor_y })
+                            v.col("img-wrap", ui.Box { w: .Fixed(VIEW_W), h: .Fixed(VIEW_H), align: .Center, justify: .Center }) { mut v =>
+                                v.image_styled("photo", ui.Size { w: dw, h: dh }, s.image, img_style)
+                            }
+                        } else {
+                            v.col("empty-label", ui.Box { w: .Fixed(VIEW_W), h: .Fixed(VIEW_H), gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                                hero.text(mut v, "empty-title", "Sin imagen", t, hero.Text { size: t.font_md, face: ui.FACE_MEDIUM })
+                                hero.text(mut v, "empty-hint", "Pulsa Abrir… (Ctrl+O), pega un archivo copiado (Ctrl+V) o escribe la ruta.", t, hero.Text { muted: true, size: t.font_sm, width: .Fixed(640.0) })
+                            }
+                        }
+                        v.canvas("sel", ui.Size { w: VIEW_W, h: VIEW_H }) { mut c, _ =>
+                            if img_w > 0 {
+                                for i in 0..regions.len() {
+                                    let r = regions[i].rect
+                                    let px = ix + r.x.to_f32() / img_w.to_f32() * iw2
+                                    let py = iy + r.y.to_f32() / img_h.to_f32() * ih2
+                                    let pw = r.w.to_f32() / img_w.to_f32() * iw2
+                                    let ph = r.h.to_f32() / img_h.to_f32() * ih2
+                                    let st2 = ui.canvas.StrokeStyle { width: 2.0, ink: pend_ink }
+                                    c.line(ui.canvas.Pt.new(px, py), ui.canvas.Pt.new(px + pw, py), st2)
+                                    c.line(ui.canvas.Pt.new(px + pw, py), ui.canvas.Pt.new(px + pw, py + ph), st2)
+                                    c.line(ui.canvas.Pt.new(px + pw, py + ph), ui.canvas.Pt.new(px, py + ph), st2)
+                                    c.line(ui.canvas.Pt.new(px, py + ph), ui.canvas.Pt.new(px, py), st2)
+                                }
+                            }
+                            if has_sel {
+                                let st2 = ui.canvas.StrokeStyle { width: 2.0, ink: sel_ink }
+                                c.line(ui.canvas.Pt.new(sel_x, sel_y), ui.canvas.Pt.new(sel_x + sel_w, sel_y), st2)
+                                c.line(ui.canvas.Pt.new(sel_x + sel_w, sel_y), ui.canvas.Pt.new(sel_x + sel_w, sel_y + sel_h), st2)
+                                c.line(ui.canvas.Pt.new(sel_x + sel_w, sel_y + sel_h), ui.canvas.Pt.new(sel_x, sel_y + sel_h), st2)
+                                c.line(ui.canvas.Pt.new(sel_x, sel_y + sel_h), ui.canvas.Pt.new(sel_x, sel_y), st2)
+                            }
+                        }
+                    }
+                    v.on_drag(|ev| .Some(.Drag(ev)))
+                    v.on_input { move e => match e.kind {
+                        .Wheel { dy, .. } => .Send(.Wheel(dy, e.x, e.y))
+                        _ => .Pass
+                    } }
+                }
+                hero.card_description(mut v, hint, t)
+            }
+            v.row("tools", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                hero.tabs(mut v, "modes", [
+                    hero.Item { key: "crop", label: "Recortar", icon: .Some(.Crop) },
+                    hero.Item { key: "black", label: "Censurar", icon: .Some(.EyeOff) },
+                    hero.Item { key: "pixel", label: "Pixelar", icon: .Some(.Grid2x2) },
+                    hero.Item { key: "blur", label: "Difuminar", icon: .Some(.Sparkles) },
+                    hero.Item { key: "move", label: "Mover", icon: .Some(.Maximize) },
+                ], s.mode, t, hero.Tabs { size: .Lg, item_width: 118.0 }) { n => .Mode(n.index) }
+                v.spacer("tools-space", .Fill, .Hug)
+                hero.button(mut v, "undo", "Deshacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Undo2), disabled: s.undo_stack.len() == 0 }, .Undo)
+                hero.button(mut v, "redo", "Rehacer", t, hero.Button { variant: .Secondary, size: .Lg, icon: .Some(.Redo2), disabled: s.redo_stack.len() == 0 }, .Redo)
+            }
+            if s.mode == 2 || s.mode == 3 {
+                v.row("strength-row", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                    hero.slider(mut v, "strength", if s.mode == 2 { "Tamaño de bloque (px)" } else { "Radio de difuminado (px)" }, s.strength, t, hero.Slider { min: if s.mode == 2 { 4.0 } else { 2.0 }, max: if s.mode == 2 { 64.0 } else { 40.0 }, step: 1.0, width: 320.0 }) { value => .Strength(value) }
+                    v.spacer("strength-space", .Fill, .Hug)
+                    hero.button(mut v, "add-pending2", "Añadir región", t, hero.Button { variant: .Secondary, icon: .Some(.Plus), disabled: !s.has_sel }, .AddPending)
+                }
+            } else if s.mode == 1 {
+                v.row("add-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    hero.text(mut v, "add-hint", "Selecciona y añade varias regiones antes de aplicar.", t, hero.Text { muted: true, size: t.font_sm })
+                    v.spacer("add-space", .Fill, .Hug)
+                    hero.button(mut v, "add-pending", "Añadir región", t, hero.Button { variant: .Secondary, icon: .Some(.Plus), disabled: !s.has_sel }, .AddPending)
+                }
+            }
+            if s.pending_regions.len() > 0 {
+                v.row("pending-row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    for i in 0..s.pending_regions.len() {
+                        let p = s.pending_regions[i]
+                        hero.button(mut v, "pend-${i}", "${i + 1} ${kind_label(p.kind)} ${p.rect.w}×${p.rect.h} ✕", t, hero.Button { variant: .DangerSoft, size: .Sm }, .RemovePending(i))
+                    }
+                    hero.button(mut v, "clear-pending", "Quitar todas", t, hero.Button { variant: .Ghost, size: .Sm, icon: .Some(.Trash2) }, .ClearPending)
+                }
+            }
+            v.row("apply-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                v.spacer("apply-space", .Fill, .Hug)
+                hero.button(mut v, "apply", if s.pending_regions.len() > 0 { "Aplicar (${s.pending_regions.len()})" } else { "Aplicar" }, t, hero.Button { size: .Lg, icon: .Some(.Check), disabled: !s.has_sel && s.pending_regions.len() == 0 }, .Apply)
+            }
+            hero.separator(mut v, "sep", .Horizontal, t)
+            v.row("save-row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                hero.text(mut v, "save-hint", if s.path.len() > 0 { "Copia limpia: ${clean_name(s.path, false)}" } else { "Se guardará como copia limpia, sin metadatos." }, t, hero.Text { muted: true, size: t.font_sm })
+                v.spacer("save-space", .Fill, .Hug)
+                hero.button(mut v, "save-jpeg", "JPEG limpio…", t, hero.Button { variant: .Secondary, icon: .Some(.Download), disabled: s.w == 0 }, .SaveJpeg)
+                hero.button(mut v, "save-png", "Guardar PNG limpio…", t, hero.Button { icon: .Some(.Save), disabled: s.w == 0 }, .SavePng)
+            }
+            if s.status.len() > 0 {
+                hero.toast(mut v, hero.Toast { key: "status", title: s.status.clone(), color: if s.status.contains("verificada") || s.status.contains("sin metadatos") { .Success } else { .Default } }, t, .DismissStatus)
+            }
+        }
+    }
+}
+
+priv fn clamp01(x: f32) -> f32 { std.f32.clamp(x, 0.0, 1.0) }
+
+priv fn to_frac(s: State, px: f32, py: f32) -> (f32, f32) {
+    let (ix, iy, iw2, ih2) = img_rect(s)
+    (clamp01((px - ix) / std.f32.max(1.0, iw2)), clamp01((py - iy) / std.f32.max(1.0, ih2)))
+}
+
+priv fn zoom_at(mut s: State, factor: f32, px: f32, py: f32) {
+    if s.w == 0 { return }
+    let (fx, fy) = to_frac(s, px, py)
+    let new_zoom = std.f32.clamp(s.zoom * factor, 0.1, 16.0)
+    let (dw, dh) = fit_size(s)
+    let ox = (VIEW_W - dw) / 2.0
+    let oy = (VIEW_H - dh) / 2.0
+    if std.f32.abs(new_zoom - 1.0) < 0.001 {
+        s.anchor_x = 0.5
+        s.anchor_y = 0.5
+    } else {
+        s.anchor_x = clamp01((px - fx * dw * new_zoom - ox) / (dw * (1.0 - new_zoom)))
+        s.anchor_y = clamp01((py - fy * dh * new_zoom - oy) / (dh * (1.0 - new_zoom)))
+    }
+    s.zoom = new_zoom
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .PathChanged(next) => s.path = move next
+        .OpenPath => s.pending = 1
+        .SavePng => s.pending = 2
+        .SaveJpeg => s.pending = 3
+        .Apply => s.pending = 4
+        .Undo => s.pending = 5
+        .Redo => s.pending = 6
+        .OpenDialog => s.pending = 7
+        .PasteFiles => s.pending = 8
+        .Mode(mode) => {
+            s.mode = mode
+            if mode == 2 && s.strength < 4.0 { s.strength = 16.0 }
+            if mode == 3 && s.strength > 40.0 { s.strength = 12.0 }
+        }
+        .Strength(value) => s.strength = value
+        .AddPending => s.pending = 9
+        .RemovePending(i) => {
+            if i < s.pending_regions.len() {
+                let kept: Vec<PendingRegion> = []
+                for j in 0..s.pending_regions.len() {
+                    if j != i { kept.push(s.pending_regions[j]) }
+                }
+                s.pending_regions = move kept
+            }
+        }
+        .ClearPending => s.pending_regions = []
+        .ZoomIn => zoom_at(mut s, 1.25, VIEW_W / 2.0, VIEW_H / 2.0)
+        .ZoomOut => zoom_at(mut s, 0.8, VIEW_W / 2.0, VIEW_H / 2.0)
+        .ZoomFit => { s.zoom = 1.0; s.anchor_x = 0.5; s.anchor_y = 0.5 }
+        .Wheel(dy, x, y) => {
+            let factor = if dy < 0.0 { 1.12 } else { 0.89 }
+            zoom_at(mut s, factor, x, y)
+        }
+        .DismissStatus => { s.status = ""; s.status_ttl = 0 }
+        .Drag(ev) => {
+            if s.w > 0 {
+                let px = ev.x - ev.rect.x
+                let py = ev.y - ev.rect.y
+                if s.mode == 4 {
+                    match ev.kind {
+                        .Start => { s.pan_start_x = s.anchor_x; s.pan_start_y = s.anchor_y }
+                        .Move | .End => {
+                            if s.zoom > 1.01 {
+                                let (dw, dh) = fit_size(s)
+                                s.anchor_x = clamp01(s.pan_start_x - ev.dx / (dw * (s.zoom - 1.0)))
+                                s.anchor_y = clamp01(s.pan_start_y - ev.dy / (dh * (s.zoom - 1.0)))
+                            }
+                        }
+                        .Cancel => {}
+                    }
+                } else {
+                    let (fx, fy) = to_frac(s, px, py)
+                    match ev.kind {
+                        .Start => { s.sx0 = fx; s.sy0 = fy; s.sx1 = fx; s.sy1 = fy; s.has_sel = true }
+                        .Move | .End => { s.sx1 = fx; s.sy1 = fy }
+                        .Cancel => s.has_sel = false
+                    }
+                }
+            }
+        }
+    }
+    move cmds
+}
+
+priv fn selection_region(s: State) -> Option<Region> {
+    if !s.has_sel || s.w == 0 { return .None }
+    let x0 = (s.sx0 * s.w.to_f32()).to_u64()
+    let y0 = (s.sy0 * s.h.to_f32()).to_u64()
+    let x1 = (s.sx1 * s.w.to_f32()).to_u64()
+    let y1 = (s.sy1 * s.h.to_f32()).to_u64()
+    region_from_corners(x0, y0, x1, y1, s.w, s.h)
+}
+
+priv fn push_history(mut s: State) {
+    s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
+    if s.undo_stack.len() > 20 {
+        let kept: Vec<Snapshot> = []
+        for i in 1..s.undo_stack.len() { kept.push(s.undo_stack[i].clone()) }
+        s.undo_stack = move kept
+    }
+    s.redo_stack = []
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } {
+    let appdata = std.sys.Env.var("APPDATA")
+    if appdata is .Some(dir) { return join_path(dir, "editor-imagenes-blood") }
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(dir) { return join_path(join_path(dir, ".config"), "editor-imagenes-blood") }
+    ""
+}
+
+priv fn remember_dir(s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.last_dir.len() == 0 { return }
+    let dir = config_dir()
+    if dir.len() == 0 { return }
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.write_atomic(join_path(dir, "ultima-carpeta.txt"), s.last_dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn recall_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = config_dir()
+    if dir.len() == 0 { return "" }
+    let text = try { std.sys.Fs.read_text(join_path(dir, "ultima-carpeta.txt"))? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    text.trim()
+}
+
+// Diálogo externo en Linux (ui.desktop es stub Unsupported ahí):
+// zenity o kdialog si están instalados. .Some("") = cancelado; .None = no disponible.
+priv fn external_dialog(save: bool, dir: str, name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let zenity = std.sys.which("zenity", .BinaryOnly)
+    if zenity is .Some(prog) {
+        let cmd = std.sys.command(prog)
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--title=${if save { "Guardar copia limpia" } else { "Abrir imagen" }}")
+        if save {
+            std.sys.arg(mut cmd, "--save")
+            std.sys.arg(mut cmd, "--filename=${join_path(dir, name)}")
+        } else if dir.len() > 0 {
+            std.sys.arg(mut cmd, "--filename=${dir}")
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(out.stdout.trim())
+    }
+    let kdialog = std.sys.which("kdialog", .BinaryOnly)
+    if kdialog is .Some(prog) {
+        let cmd = std.sys.command(prog)
+        if save {
+            std.sys.arg(mut cmd, "--getsavefilename")
+            std.sys.arg(mut cmd, join_path(dir, name))
+            std.sys.arg(mut cmd, "*.png *.jpg *.jpeg")
+        } else {
+            std.sys.arg(mut cmd, "--getopenfilename")
+            std.sys.arg(mut cmd, if dir.len() > 0 { dir.clone() } else { "." })
+            std.sys.arg(mut cmd, "*.png *.jpg *.jpeg *.webp *.gif *.bmp")
+        }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+        return .Some(out.stdout.trim())
+    }
+    .None
+}
+
+// Abre el diálogo nativo; en Linux cae a zenity/kdialog.
+priv fn pick_open(s: State) -> Option<str> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir: Option<str> = if s.last_dir.len() > 0 { .Some(s.last_dir.clone()) } else { .None }
+    let native = try {
+        ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title: .Some("Abrir imagen"), directory: dir,
+            allowed_extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp"],
+        })?
+    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => return external_dialog(false, s.last_dir, "") }
+    match move native {
+        .Some(files) => if files.len() > 0 { .Some(files[0].clone()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn pick_save(s: State, jpeg: bool) -> Option<str> needs { ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let name = clean_name(if s.path.len() > 0 { s.path.clone() } else { "imagen.png" }, jpeg)
+    let dir: str = if s.last_dir.len() > 0 { s.last_dir.clone() } else { parent_dir(s.path) }
+    let native = try {
+        ui.desktop.save_file(ui.desktop.SaveFileOptions {
+            title: .Some("Guardar copia limpia"),
+            directory: if dir.len() > 0 { .Some(dir.clone()) } else { .None },
+            default_name: .Some(name.clone()),
+            allowed_extensions: [if jpeg { "jpg" } else { "png" }],
+        })?
+    } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => return external_dialog(true, dir, name) }
+    move native
+}
+
+priv fn load_path(mut s: State, path: str) needs { std.sys.Env, std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        set_status(mut s, "no pude leer esa ruta")
+        return
+    } }
+    let had_meta = has_metadata(bytes.view_of())
+    let loaded = try { load_clean(bytes.view_of())? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+        set_status(mut s, "formato no soportado o archivo dañado")
+        return
+    } }
+    let (pixels, w, h) = move loaded
+    s.pixels = move pixels
+    s.w = w
+    s.h = h
+    s.path = path.clone()
+    let dir = parent_dir(path)
+    if dir.len() > 0 { s.last_dir = dir }
+    remember_dir(s)
+    s.has_sel = false
+    s.pending_regions = []
+    s.undo_stack = []
+    s.redo_stack = []
+    s.zoom = 1.0
+    s.anchor_x = 0.5
+    s.anchor_y = 0.5
+    s.preview_dirty = true
+    set_status(mut s, if had_meta {
+        "abierta ${w}x${h} · traía metadatos/exif: se descartaron al abrir"
+    } else {
+        "abierta ${w}x${h} · sin metadatos detectados"
+    })
+}
+
+priv fn run_pending(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
+    let action = s.pending
+    s.pending = 0
+    if action == 1 {
+        load_path(mut s, s.path.clone())
+    } else if action == 7 {
+        let picked = pick_open(s)
+        if picked is .Some(path) && path.len() > 0 {
+            load_path(mut s, path)
+        } else if picked is .Some(_) {
+            set_status(mut s, "apertura cancelada")
+        } else {
+            set_status(mut s, "sin diálogo disponible: escribe la ruta y pulsa Abrir ruta")
+        }
+    } else if action == 8 {
+        let files = try { ui.desktop.clipboard_read_files()? } catch { ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidUrl { .. } | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.Failed { .. } => [] }
+        if files.len() > 0 {
+            load_path(mut s, files[0].clone())
+        } else {
+            set_status(mut s, "no hay un archivo copiado en el portapapeles")
+        }
+    } else if action == 2 || action == 3 {
+        if s.w == 0 {
+            set_status(mut s, "primero abre una imagen")
+            return
+        }
+        let jpeg = action == 3
+        let target = pick_save(s, jpeg)
+        let out_path = match move target {
+            .Some(p) => if p.len() > 0 { p } else {
+                set_status(mut s, "guardado cancelado")
+                return
+            }
+            .None => {
+                // Sin diálogo (Linux sin zenity/kdialog): copia automática
+                // en la última carpeta con el nombre limpio.
+                let dir = if s.last_dir.len() > 0 { s.last_dir.clone() } else { parent_dir(s.path) }
+                join_path(dir, clean_name(s.path, jpeg))
+            }
+        }
+        let encoded = try { encode_clean(s.pixels.clone(), s.w, s.h, jpeg)? } catch { image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            set_status(mut s, "no pude codificar la imagen")
+            return
+        } }
+        let clean = !has_metadata(encoded.view_of())
+        let saved = try { std.sys.Fs.write_atomic(out_path, encoded.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        if saved {
+            let dir = parent_dir(out_path)
+            if dir.len() > 0 { s.last_dir = dir }
+            remember_dir(s)
+        }
+        set_status(mut s, if saved && clean {
+            "guardada en ${out_path} · verificada sin metadatos ni exif"
+        } else if saved {
+            "guardada en ${out_path} · ojo: la verificación detectó metadatos"
+        } else {
+            "no pude guardar en esa ruta"
+        })
+    } else if action == 9 {
+        let sel = selection_region(s)
+        if sel is .None || s.mode == 0 || s.mode == 4 {
+            set_status(mut s, "selecciona una región con una herramienta de censura")
+            return
+        }
+        let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
+        let kind: CensorKind = match s.mode { 2 => .Pixelate, 3 => .Blur, _ => .Black }
+        s.pending_regions.push(PendingRegion { rect: r, kind, strength: s.strength.to_u64() })
+        s.has_sel = false
+        set_status(mut s, "región añadida (${s.pending_regions.len()} pendiente(s))")
+    } else if action == 4 {
+        if s.mode == 0 {
+            let sel = selection_region(s)
+            if sel is .None {
+                set_status(mut s, "selecciona primero la región a recortar")
+                return
+            }
+            let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
+            push_history(mut s)
+            s.pixels = crop_rgba(s.pixels.view_of(), s.w, r)
+            s.w = r.w
+            s.h = r.h
+            s.pending_regions = []
+            s.zoom = 1.0
+            s.anchor_x = 0.5
+            s.anchor_y = 0.5
+            set_status(mut s, "recortada a ${r.w}x${r.h}")
+        } else if s.pending_regions.len() > 0 {
+            push_history(mut s)
+            let regions = s.pending_regions.clone()
+            apply_pending(mut s.pixels, s.w, s.h, regions.view_of())
+            set_status(mut s, "${regions.len()} región(es) censurada(s)")
+            s.pending_regions = []
+        } else {
+            let sel = selection_region(s)
+            if sel is .None {
+                set_status(mut s, "selecciona primero una región arrastrando sobre la imagen")
+                return
+            }
+            let r = sel.unwrap_or(Region { x: 0, y: 0, w: 0, h: 0 })
+            push_history(mut s)
+            if s.mode == 2 {
+                censor_pixelate(mut s.pixels, s.w, r, s.strength.to_u64())
+                set_status(mut s, "región pixelada")
+            } else if s.mode == 3 {
+                censor_blur(mut s.pixels, s.w, s.h, r, s.strength.to_u64())
+                set_status(mut s, "región difuminada")
+            } else {
+                censor_black(mut s.pixels, s.w, r)
+                set_status(mut s, "región censurada en negro")
+            }
+        }
+        s.has_sel = false
+        s.preview_dirty = true
+    } else if action == 5 {
+        if s.undo_stack.len() > 0 {
+            s.redo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
+            let snap = s.undo_stack[s.undo_stack.len() - 1].clone()
+            let kept: Vec<Snapshot> = []
+            for i in 0..s.undo_stack.len() - 1 { kept.push(s.undo_stack[i].clone()) }
+            s.undo_stack = move kept
+            s.pixels = snap.pixels.clone()
+            s.w = snap.w
+            s.h = snap.h
+            s.has_sel = false
+            s.pending_regions = []
+            s.preview_dirty = true
+            set_status(mut s, "deshecho")
+        } else {
+            set_status(mut s, "nada que deshacer")
+        }
+    } else if action == 6 {
+        if s.redo_stack.len() > 0 {
+            s.undo_stack.push(Snapshot { pixels: s.pixels.clone(), w: s.w, h: s.h })
+            let snap = s.redo_stack[s.redo_stack.len() - 1].clone()
+            let kept: Vec<Snapshot> = []
+            for i in 0..s.redo_stack.len() - 1 { kept.push(s.redo_stack[i].clone()) }
+            s.redo_stack = move kept
+            s.pixels = snap.pixels.clone()
+            s.w = snap.w
+            s.h = snap.h
+            s.has_sel = false
+            s.pending_regions = []
+            s.preview_dirty = true
+            set_status(mut s, "rehecho")
+        } else {
+            set_status(mut s, "nada que rehacer")
+        }
+    }
+    if s.preview_dirty && s.w > 0 {
+        s.preview_dirty = false
+        if s.image.is_none() {
+            s.image = sh.upload_image(s.pixels.view_of(), s.w, s.h)
+        } else {
+            s.image = sh.replace_image(s.image, s.pixels.view_of(), s.w, s.h)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.desktop.Host.Live, std.sys.Host } { run_app() }
+}
+
+priv fn app_theme() -> hero.theme.Theme {
+    let t = hero.theme.Theme.skin(.Dark, .BloodRed)
+    t.font_xs = 12.0
+    t.font_sm = 14.0
+    t.font_md = 15.0
+    t.font_lg = 20.0
+    t.font_xl = 28.0
+    t.radius = 8.0
+    t.field_radius = 12.0
+    move t
+}
+
+priv fn register_inter(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let files = ["Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf", "Inter-Light.ttf"]
+    let dirs = ["fonts/", "./fonts/", "editor-imagenes-blood/fonts/", "../fonts/"]
+    let regular_ok = false
+    for i in 0..5u64 {
+        let slot = (16u64 + i).to_u8()
+        let ok = false
+        for d in dirs {
+            if !ok { ok = sh.font(slot, "${d}${files[i]}", i.to_u8()) }
+        }
+        if !ok && i < 4u64 { ok = sh.font(slot, "Inter", i.to_u8()) }
+        if i == 0u64 { regular_ok = ok }
+    }
+    regular_ok
+}
+
+priv fn run_app() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Host } {
+    let sh = ui.Window.open(WIN_W, WIN_H, "editor de imágenes — sin metadatos", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let font_ok = register_inter(mut sh)
+    let app = State { theme: app_theme() }
+    app.last_dir = recall_dir()
+    if !font_ok { set_status(mut app, "no encontré Inter en fonts/: uso la fuente del sistema") }
+    let args = std.os.args()
+    if args.len() > 0 {
+        app.path = args[0].clone()
+        app.pending = 1
+    }
+    let scene = ui.Scene.open<Msg>(256, WIN_W, WIN_H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let open = true
+    while open {
+        run_pending(mut app, mut sh)
+        if app.status_ttl > 0 {
+            app.status_ttl -= 1
+            if app.status_ttl == 0 { app.status = "" }
+        }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+            sh.poll_inputs_with(12u64, mut into, mut scene, mut app, text, draw, on)
+        }
+        if open {
+            let kind = scene.step_with(app, mut sh, text, draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+            }
+        }
+    }
+    sh.close()
+    0u8
+}

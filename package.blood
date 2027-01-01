@@ -1,0 +1,15 @@
+Package {
+    name: "editor_imagenes_blood"
+    version: "0.4.0"
+    entry: "editor_imagenes_blood.main"
+    deps: [
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+        Dep { name: "hero.core", source: .Path { path: "vendor/core" } }
+        Dep { name: "hero.theme", source: .Path { path: "vendor/theme" } }
+        Dep { name: "hero", source: .Path { path: "vendor/components" } }
+    ]
+}

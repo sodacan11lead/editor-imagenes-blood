@@ -1,0 +1,196 @@
+/// Segmented date and time entry. Navigation and typed digits are scoped to a focused part.
+namespace hero
+
+/// Segment events. The application owns the committed value, prefix and selection.
+pub enum SegmentEvent {
+    /// Move to another segment and focus it.
+    Focus { index: u64, target: ui.Id }
+    /// Step by a signed increment.
+    Step { index: u64, amount: i64 }
+    /// Type a digit or paste an ISO value.
+    Type { index: u64, value: str, root: ui.Id }
+}
+
+priv fn date_part(i: u64) -> hero.core.DateSegment { match i { 0 => .Month, 1 => .Day, _ => .Year } }
+priv fn time_part(i: u64) -> hero.core.TimeSegment { match i { 0 => .Hour, 1 => .Minute, _ => .Second } }
+
+priv fn choose_date_part(mut state: hero.core.DateFieldState, i: u64) {
+    if state.segment != date_part(i) {
+        state.segment = date_part(i)
+        state.prefix = 0
+        state.digits = 0
+    }
+}
+
+priv fn choose_time_part(mut state: hero.core.TimeFieldState, i: u64) {
+    if state.segment != time_part(i) {
+        state.segment = time_part(i)
+        state.prefix = 0
+        state.digits = 0
+    }
+}
+
+/// Apply a keyboard edit to a calendar field. ISO paste is atomic.
+pub fn edit_date<Msg>(mut state: hero.core.DateFieldState, event: SegmentEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Focus { index, target } => {
+            choose_date_part(mut state, index)
+            cmds.focus(target)
+        }
+        .Step { index, amount } => {
+            choose_date_part(mut state, index)
+            state.step(amount)
+        }
+        .Type { index, value, root } => {
+            if hero.core.DateValue.parse(value) is .Some(d) {
+                state = hero.core.DateFieldState { value: d, segment: state.segment }
+                return
+            }
+            if value.len() > 4 { return }
+            for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return } }
+            let at = index
+            choose_date_part(mut state, at)
+            for i in 0..value.len() {
+                if state.enter(value.byte(i) - '0') && at < 2 {
+                    at += 1
+                    choose_date_part(mut state, at)
+                    cmds.focus(root.index(at).child("value"))
+                }
+            }
+        }
+    }
+}
+
+/// Apply a clock-field edit. The optional fourth segment switches AM and PM.
+pub fn edit_time<Msg>(mut state: hero.core.TimeFieldState, event: SegmentEvent, mut cmds: ui.Cmds<Msg>) {
+    match event {
+        .Focus { index, target } => {
+            if index < 3 { choose_time_part(mut state, index) }
+            cmds.focus(target)
+        }
+        .Step { index, amount } => {
+            if index == 3 { state.value = state.value.advance(43200) }
+            else {
+                choose_time_part(mut state, index)
+                state.step(amount)
+            }
+        }
+        .Type { index, value, root } => {
+            if hero.core.TimeValue.parse(value) is .Some(time) {
+                state = hero.core.TimeFieldState { value: time, segment: state.segment }
+                return
+            }
+            if index == 3 {
+                let pm = state.value.hour >= 12
+                if (pm && value.eq_fold("a")) || (!pm && value.eq_fold("p")) { state.value = state.value.advance(43200) }
+                return
+            }
+            if value.len() > 2 { return }
+            for i in 0..value.len() { if value.byte(i) < '0' || value.byte(i) > '9' { return } }
+            choose_time_part(mut state, index)
+            for i in 0..value.len() {
+                if state.enter(value.byte(i) - '0') && index == 0 {
+                    choose_time_part(mut state, 1)
+                    cmds.focus(root.index(1).child("value"))
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SegmentStyle {
+    normal: ui.StyleId
+    current: ui.StyleId
+    slash: ui.StyleId
+    disabled: bool
+    invalid: bool
+}
+
+priv fn segment_styles<Msg>(mut v: ui.View<Msg>, t: hero.theme.Theme, spec: Input) -> SegmentStyle {
+    let base = ui.Style {
+        text_trim: .Cap, pad: ui.Insets.xy(2.0, 0.0), radius: 4.0
+        font: font(t.font_sm, ui.FACE_MEDIUM), color: .Some(ink(if spec.invalid { t.danger } else { t.foreground }))
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(t.default)), pressed_bg: .Some(ink(t.soft(.Accent, true)))
+    }
+    SegmentStyle {
+        normal: v.style(base), current: v.style(ui.Style { bg: .Some(ink(t.soft(.Accent, false))), color: .Some(ink(t.soft_foreground(.Accent))), ..base })
+        slash: v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR)), disabled: spec.disabled, invalid: spec.invalid
+    }
+}
+
+priv fn segment<Msg: std.Storable>(
+    mut v: ui.View<Msg>, index: u64, value: str, name: str, active: bool, styles: SegmentStyle, previous: u64, next: u64, send: (move SegmentEvent) -> Msg
+) {
+    let root = v.scope_id()
+    v.row_ix(index, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        let target = root.index(index).child("value")
+        let press = if index == 3 { SegmentEvent.Step { index, amount: 1 } } else { SegmentEvent.Focus { index, target } }
+        let shape = v.lookup_style(if active { styles.current } else { styles.normal })
+        v.button_box("value", value, .Hug, .Fixed(24.0), v.style(shape.with_focus_for(target)), send(move press))
+        v.describe(field_flags(styles.disabled, styles.invalid), name)
+        if !styles.disabled {
+            v.on_key(.Up, ui.Mods {}, send(.Step { index, amount: 1 }))
+            v.on_key(.Down, ui.Mods {}, send(.Step { index, amount: -1 }))
+            v.on_key(.Left, ui.Mods {}, send(.Focus { index: previous, target: root.index(previous).child("value") }))
+            v.on_key(.Right, ui.Mods {}, send(.Focus { index: next, target: root.index(next).child("value") }))
+            v.on_input { move e =>
+                if move e.kind is .Text(text) { return .Send(send(.Type { index, value: move text, root })) }
+                .Pass
+            }
+        }
+    }
+}
+
+priv fn date_segments<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, s: hero.core.DateFieldState, styles: SegmentStyle, send: (move SegmentEvent) -> Msg) {
+    let d = s.value.date()
+    v.row(key, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        segment(mut v, 0, "${d.month.to_u64()}", "Month", s.segment == .Month, styles, 2, 1, send)
+        v.text("slash1", "/", styles.slash)
+        segment(mut v, 1, "${d.day.to_u64()}", "Day", s.segment == .Day, styles, 0, 2, send)
+        v.text("slash2", "/", styles.slash)
+        segment(mut v, 2, "${d.year}", "Year", s.segment == .Year, styles, 1, 0, send)
+    }
+}
+
+/// Editable month, day and year with keyboard navigation and validated paste.
+pub fn date_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, state: hero.core.DateFieldState, t: hero.theme.Theme, spec: Input, send: (move SegmentEvent) -> Msg) {
+    let styles = segment_styles(mut v, t, spec)
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, style: v.style(input_style(t, spec)) }) { mut v =>
+        date_segments(mut v, "segments", state, styles, send)
+    }
+}
+
+/// Clock display convention.
+@derive(Copy)
+pub struct TimeField {
+    /// Display a meridiem toggle. Defaults to a 24-hour clock.
+    pub twelve_hour: bool = false
+    /// Display seconds. Off by default.
+    pub seconds: bool = false
+}
+
+/// Hour, minute and optional seconds or meridiem control.
+pub fn time_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, state: hero.core.TimeFieldState, display_mode: TimeField, t: hero.theme.Theme, spec: Input, send: (move SegmentEvent) -> Msg) {
+    let styles = segment_styles(mut v, t, spec)
+    let twelve_hour = display_mode.twelve_hour
+    let seconds = display_mode.seconds
+    let time = state.value
+    let h = time.hour.to_u64()
+    let hour = if twelve_hour { (h + 11) % 12 + 1 } else { h }
+    let display = time.format(true)
+    let last: u64 = if twelve_hour { 3 } else if seconds { 2 } else { 1 }
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(control_height(spec.size)), align: .Center, style: v.style(input_style(t, spec)) }) { mut v =>
+        segment(mut v, 0, "$hour", "Hour", state.segment == .Hour, styles, last, 1, send)
+        v.text("colon", ":", styles.slash)
+        segment(mut v, 1, display[3..5], "Minute", state.segment == .Minute, styles, 0, if seconds { 2 } else if twelve_hour { 3 } else { 0 }, send)
+        if seconds {
+            v.text("separator", ":", styles.slash)
+            segment(mut v, 2, display[6..8], "Second", state.segment == .Second, styles, 1, if twelve_hour { 3 } else { 0 }, send)
+        }
+        if twelve_hour {
+            v.spacer("gap", .Fixed(4.0), .Hug)
+            segment(mut v, 3, if h >= 12 { "PM" } else { "AM" }, "AM or PM", false, styles, if seconds { 2 } else { 1 }, 0, send)
+        }
+    }
+}

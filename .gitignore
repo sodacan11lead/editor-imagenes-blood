@@ -1,0 +1,21 @@
+.blood/
+# Binarios compilados
+/editor-imagenes
+/editor_imagenes_blood
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+# Salidas y pruebas locales
+*-limpia.png
+*-limpia.jpg
+prueba-*
+*.zip
+*.tar.gz
+.DS_Store

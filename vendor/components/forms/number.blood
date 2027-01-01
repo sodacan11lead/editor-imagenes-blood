@@ -1,0 +1,80 @@
+/// Numeric editing retains intermediate spellings and commits a valid value on blur.
+namespace hero
+
+/// Numeric editing intent.
+pub enum NumberEvent {
+    /// New draft text, which may be incomplete.
+    Edit { text: str }
+    /// Commit the draft, restoring the last valid value on failure.
+    Commit
+    /// Increment or decrement by a number of steps.
+    Step { amount: i64 }
+    /// Roll back uncommitted changes.
+    Cancel
+}
+
+/// Last committed value, draft and bounds.
+pub struct NumberFieldState {
+    /// Committed numeric value, initially zero.
+    pub value: f32 = 0.0
+    /// Draft, absent until editing starts.
+    pub draft: Option<str> = .None
+    /// Minimum, default zero.
+    pub min: f32 = 0.0
+    /// Maximum, default one million.
+    pub max: f32 = 1000000.0
+    /// Step, default one.
+    pub step: f32 = 1.0
+}
+
+priv fn number_range(s: NumberFieldState) -> ui.kit.SliderSpec {
+    ui.kit.SliderSpec { min: s.min, max: s.max, step: s.step }
+}
+
+/// Apply a step or confirm the draft. Invalid or nonfinite text restores the last valid value.
+pub fn NumberFieldState.apply(mut s: NumberFieldState, event: NumberEvent) {
+    if event is .Edit(text) { s.draft = .Some(text.clone())
+        return }
+    let range = number_range(s)
+    if !(event is .Cancel) {
+        if s.draft is .Some(raw) {
+            let value = std.num.parse_f32(raw.trim()) ?? s.value
+            if value.is_finite() { s.value = ui.kit.slider_snap(value, range) }
+        }
+        if event is .Step(amount) { s.value = ui.kit.slider_step_by(s.value, amount, range) }
+    }
+    s.draft = .None
+}
+
+// A plain input uses at most three fractional digits and no grouping. Avoid
+// constructing general-purpose decimal buffers on every thumb or field frame.
+priv fn decimal_label(value: f32) -> str {
+    let result = ""
+    if value.is_finite() { result.push_f64_trimmed(value.to_f64(), 3) }
+    move result
+}
+
+/// Editable number with step buttons, Up and Down, Enter to commit and Escape to revert.
+pub fn number_field<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, name: str, s: NumberFieldState, t: hero.theme.Theme, spec: Input, send: (move NumberEvent) -> Msg) {
+    let h = control_height(spec.size)
+    let base = input_style(t, spec)
+    v.row(key, ui.Box { w: spec.width, h: .Fixed(h), align: .Center, style: v.style(base), pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+        let buttons = Button { size: .Sm, variant: .Ghost, icon_only: true }
+        button(mut v, "decrement", "Decrease", t, Button { icon: .Some(.Minus), disabled: spec.disabled || s.value <= s.min, ..buttons }, send(.Step(-1)))
+        let display = decimal_label(s.value)
+        let style = ui.Style { color: .Some(ink(t.field_foreground)), bg: .Some(ui.Color.clear()), text_align: .Some(.Center), font: base.font, pad: ui.Insets.all(0.0) }
+        if s.draft is .Some(draft) {
+            field_leaf(mut v, "edit", name, draft, style, Input { width: .Fill, ..spec }) { move raw => send(.Edit(move raw)) }
+        } else {
+            field_leaf(mut v, "edit", name, display, style, Input { width: .Fill, ..spec }) { move raw => send(.Edit(move raw)) }
+        }
+        if !spec.disabled {
+            v.on_key(.Up, ui.Mods {}, send(.Step(1)))
+            v.on_key(.Down, ui.Mods {}, send(.Step(-1)))
+            v.on_key(.Enter, ui.Mods {}, send(.Commit))
+            v.on_key(.Escape, ui.Mods {}, send(.Cancel))
+            v.on_input { move event => if event.kind is .Blur && s.draft.is_some() { .Send(send(.Commit)) } else { .Pass } }
+        }
+        button(mut v, "increment", "Increase", t, Button { icon: .Some(.Plus), disabled: spec.disabled || s.value >= s.max, ..buttons }, send(.Step(1)))
+    }
+}

@@ -1,0 +1,84 @@
+/// Sortable table sharing the same virtualized window as ListBox.
+namespace hero
+
+/// Column heading, width and sorting behavior.
+pub struct TableColumn {
+    /// Accessible column heading.
+    pub title: str
+    /// Column width, default equal share of available space.
+    pub width: ui.Sizing = .Fill
+    /// Toggle sorting on activation, enabled by default.
+    pub sortable: bool = true
+}
+
+@derive(Copy)
+priv struct StatusStyles {
+    fill: ui.StyleId
+    label: ui.StyleId
+}
+
+priv fn status_styles<Msg>(mut v: ui.View<Msg>, role: hero.core.Color, t: hero.theme.Theme) -> StatusStyles {
+    let fill = for_blend(t.soft(role, false), t.surface)
+    StatusStyles {
+        fill: v.style(rounded(fill))
+        label: v.style(label_style(t.soft_foreground(role), t.font_xs, ui.FACE_SEMIBOLD))
+    }
+}
+
+priv fn table_styles<Msg>(mut v: ui.View<Msg>, t: hero.theme.Theme, enabled: bool) -> [StatusStyles; 5] {
+    if !enabled { return [StatusStyles { fill: ui.StyleId.none(), label: ui.StyleId.none() }; 5] }
+    [status_styles(mut v, .Default, t), status_styles(mut v, .Accent, t),
+        status_styles(mut v, .Success, t), status_styles(mut v, .Warning, t), status_styles(mut v, .Danger, t)]
+}
+
+priv fn status_index(role: hero.core.Color) -> u64 {
+    match role { .Default => 0, .Accent => 1, .Success => 2, .Warning => 3, .Danger => 4 }
+}
+
+priv fn table_cells<Msg>(mut v: ui.View<Msg>, row: Item, styles: RowStyles, columns: [TableColumn], badges: [StatusStyles; 5]) {
+    for j in 0..columns.len() {
+        v.col_ix(j, ui.Box { w: columns[j].width }) { mut v =>
+            if row.status is .Some(role) && j + 1 == columns.len() {
+                let badge = badges[status_index(role)]
+                v.row("status", ui.Box { w: .Hug, pad: ui.Insets.xy(6.0, 0.0), h: .Fixed(22.0), align: .Center, style: badge.fill }) { mut v =>
+                    v.text("value", cell(row, j), badge.label)
+                }
+            } else {
+                v.text_box("value", cell(row, j), .Fill, .Hug, if j == 0 { styles.title } else { styles.detail })
+            }
+        }
+    }
+}
+
+/// Render column headers and virtualized rows. The leading cell is Item.label.
+pub fn table<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, c: Collection, columns: [TableColumn], t: hero.theme.Theme, spec: ListBox, send: (ListEvent) -> Msg) {
+    let base = elevated(t, t.surface, t.radius * 2.0, false)
+    v.col(key, ui.Box { w: spec.width, pad: ui.Insets.all(8.0), gap: 4.0, style: v.style(base) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(34.0), style: v.style(solid(t.default, t.radius)), gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), align: .Center }) { mut v =>
+            let label = v.style(label_style(t.muted, t.font_xs, ui.FACE_SEMIBOLD))
+            let ring = if c.focus_header is .Some(col) && col < columns.len() {
+                v.style(ui.Style { radius: t.radius, focus_for: v.scope_id().index(col) })
+            } else { ui.StyleId.none() }
+            for i in 0..columns.len() {
+                let col = columns[i]
+                let style = if c.focus_header == .Some(i) { ring } else { ui.StyleId.none() }
+                v.row_ix(i, ui.Box { w: col.width, h: .Fill, align: .Center, gap: 4.0, style }) { mut v =>
+                    v.text("heading", col.title, label)
+                    v.describe_heading()
+                    if c.order is .Some(sort) {
+                        if sort.column == i { hero_icon(mut v, "sort", if sort.descending { .ArrowDown } else { .ArrowUp }, 14.0, t.accent, "") }
+                    }
+                }
+                if col.sortable && !spec.disabled {
+                    v.on_click(send(.Sort(i)))
+                    v.on_input { move e =>
+                        if e.kind is .Focus && c.focus_header != .Some(i) { return .Send(send(.Focus { index: i, header: true })) }
+                        .Pass
+                    }
+                    v.describe(0, col.title)
+                }
+            }
+        }
+        collection_view(mut v, "body", c, t, ListBox { width: .Fill, surface: false, ..spec }, columns, send)
+    }
+}

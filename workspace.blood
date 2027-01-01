@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "vendor/core", "vendor/theme", "vendor/components"]
+    default: ["."]
+}

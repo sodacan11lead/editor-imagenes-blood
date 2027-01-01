@@ -1,0 +1,67 @@
+/// Collapsible content with explicit size springs and clipped exit ghosts.
+namespace hero
+
+/// Configuration for an independently controlled disclosure.
+@derive(Copy)
+pub struct Disclosure {
+    /// Expanded content viewport, default 64 points.
+    pub height: f32 = 64.0
+    /// Trigger height, default 44 points.
+    pub trigger_height: f32 = 44.0
+    /// Use a transparent accordion container on a page, disabled by default.
+    pub plain: bool = false
+    /// Disable activation, off by default.
+    pub disabled: bool = false
+}
+
+/// Toggle an accessible body with a spring-sized viewport. Closed children have no live routes.
+pub fn disclosure<Msg>(mut v: ui.View<Msg>, key: str, title: str, expanded: bool, t: hero.theme.Theme, spec: Disclosure, move toggle: Msg, body: (mut ui.View<Msg>) -> ()) {
+    v.col(key, ui.Box {}) { mut v =>
+        let button = ui.Style {
+            font: font(t.font_sm, ui.FACE_SEMIBOLD), text_trim: .Cap, text_align: .Some(.Left)
+            pad: ui.Insets { left: 4.0, right: 24.0 }, bg: .Some(ui.Color.clear()), color: .Some(ink(t.foreground))
+            hover_bg: .Some(ink(t.soft(.Default, false))), opacity: opacity(t, spec.disabled), radius: t.radius
+        }
+        v.stack("header", ui.Box { h: .Fixed(spec.trigger_height) }) { mut v =>
+            let owner = v.scope_id().child("trigger")
+            v.button_box("trigger", title, .Fill, .Fill, v.style(button.with_focus_for(owner)), move toggle)
+            v.describe(disabled_flag(spec.disabled) | (if expanded { ui.EXPANDED } else { 0u8 }), if expanded { "Expanded" } else { "Collapsed" })
+            let style = ui.Style { rotation: if expanded { 180.0 } else { 0.0 }, transition: .Curve(motion.SWIFT.enter) }
+            v.row("arrow", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+                v.decorative()
+                v.row("rotate", square(16.0, v.style(style))) { mut v =>
+                    hero_icon(mut v, "glyph", .ChevronDown, 16.0, t.muted, "")
+                }
+            }
+        }
+        let height = if expanded { std.f32.max(1.0, spec.height) } else { 0.0 }
+        let clip = ui.Style { clip_children: true }.with_transition(.Curve(motion.REFLOW.enter))
+        v.col("viewport", ui.Box { h: .Fixed(height), style: v.style(clip) }) { mut v =>
+            v.spring_size()
+            if expanded {
+                let transition = ui.Style { fade_enter: true, fade_exit: true, transition: .Curve(motion.SWIFT.enter) }
+                v.col("body", ui.Box { pad: ui.Insets.xy(4.0, 4.0), style: v.style(transition) }) { mut v =>
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+/// A set of disclosures. The supplied selection supports single or multiple expansion.
+pub fn accordion<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], expanded: hero.core.SelectedKeys, t: hero.theme.Theme, spec: Disclosure, send: (u64) -> Msg) {
+    v.col(key, ui.Box { pad: ui.Insets.xy(12.0, 4.0), style: v.style(if spec.plain { ui.Style {} } else { elevated(t, t.surface, 2.0 * t.radius, false) }) }) { mut v =>
+        let border = v.style(solid(t.separator, 0.0))
+        let detail = v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR))
+        for i in 0..items.len() {
+            let item = items[i]
+            v.col_ix(i, ui.Box {}) { mut v =>
+                if i > 0 { v.rect("separator", ui.Box { h: .Fixed(t.border_width), style: border }) }
+                let row = Disclosure { disabled: spec.disabled || item.disabled, ..spec }
+                disclosure(mut v, "section", item.label, expanded.contains(item.key), t, row, send(i)) { mut v =>
+                    v.text_box("detail", item.detail, .Fill, .Hug, detail)
+                }
+            }
+        }
+    }
+}

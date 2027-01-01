@@ -1,0 +1,174 @@
+/// Scoped native overlay containers. Mount after the page inside the same full-size stack.
+namespace hero
+
+/// Shared overlay state. Focus restoration is per instance, including nested dialogs.
+@derive(Copy, Eq)
+pub struct OverlayState {
+    /// Whether a live panel should receive input, initially false.
+    pub open: bool = false
+    /// The exact initiating control, absent when opened programmatically.
+    pub trigger: ui.Id = ui.Id.none()
+}
+
+/// Remember the initiating control and optionally choose the first live child.
+pub fn OverlayState.show<Msg>(mut s: OverlayState, trigger: ui.Id, first: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    if !s.open { s.trigger = trigger }
+    s.open = true
+    if !first.is_none() { cmds.focus(first) }
+}
+
+/// Dismiss once, relinquishing the stored owner before requesting focus.
+pub fn OverlayState.dismiss<Msg>(mut s: OverlayState, mut cmds: ui.Cmds<Msg>) {
+    if !s.open { return }
+    let id = s.trigger
+    s.open = false
+    s.trigger = ui.Id.none()
+    if !id.is_none() { cmds.focus(id) }
+}
+
+/// Edges from which a drawer can appear.
+@derive(Copy, Eq, Show, std.Name)
+pub enum DrawerSide { Left, Right, Top, Bottom }
+
+/// Backdrop treatment. Blur uses a lighter scrim and adds native frost where supported.
+@derive(Copy, Eq, Show, std.Name)
+pub enum Backdrop { Opaque, Blur, Transparent }
+
+/// Modal geometry. Horizontal drawers use width and vertical drawers use height.
+@derive(Copy)
+pub struct Panel {
+    /// Background dimming, default Opaque.
+    pub backdrop: Backdrop = .Opaque
+    /// Optional icon on the title row. None by default.
+    pub header_icon: Option<hero.theme.IconName> = .None
+    /// Panel width, default 448 points.
+    pub width: f32 = 448.0
+    /// Drawer height, default 280 points.
+    pub height: f32 = 280.0
+    /// Inset, default 20 points.
+    pub padding: f32 = 20.0
+    /// Body spacing, default 14 points.
+    pub gap: f32 = 14.0
+    /// Permit outside pointer dismissal, enabled by default.
+    pub dismiss_outside: bool = true
+    /// Show a labelled close action, enabled by default.
+    pub close_button: bool = true
+}
+
+// Blood starts an entry transition only at a newly mounted subtree's first node.
+// Keep the panel's moving parent independent of the stationary hit barrier.
+priv fn layer_motion(token: motion.Token, dy: f32) -> ui.Style {
+    ui.Style { overlay: true, blocks_input: false, fade_enter: true, fade_exit: true,
+        enter_dy: dy, transition: .Curve(token.enter) }
+}
+
+priv fn floating(t: hero.theme.Theme, radius: f32, token: motion.Token, blocks: bool) -> ui.Style {
+    ui.Style {
+        overlay: true, blocks_input: blocks, fade_enter: true, fade_exit: true, enter_dy: 6.0
+        transition: .Curve(token.enter), ..elevated(t, t.overlay, radius, true)
+    }
+}
+
+// Blood includes every click target in keyboard traversal, even if decorative.
+// Use a real button title and bind the visible focus ring to the panel it closes.
+priv fn dismiss_target<Msg>(mut v: ui.View<Msg>, key: str, label: str, move dismiss: Msg) -> ui.Id {
+    let target = v.scope_id().child(key)
+    let transparent = ui.Color.clear()
+    let style = ui.Style { color: .Some(transparent), bg: .Some(transparent),
+        hover_bg: .Some(transparent), pressed_bg: .Some(transparent), pad: ui.Insets.all(0.0) }
+    v.button_box(key, label, .Fill, .Fill, v.style(style), move dismiss)
+    target
+}
+
+priv fn dialog_layer<Msg: std.Clone + std.Storable>(
+    mut v: ui.View<Msg>, key: str, title: str, t: hero.theme.Theme, spec: Panel, side: Option<DrawerSide>,
+    move dismiss: Msg, body: (mut ui.View<Msg>) -> ()
+) {
+    let vw = std.f32.max(1.0, v.width())
+    let vh = std.f32.max(1.0, v.height())
+    let width = std.f32.min(spec.width, std.f32.max(1.0, vw - 32.0))
+    let height = std.f32.min(spec.height, std.f32.max(1.0, vh - 32.0))
+    let wide = side == .Some(.Top) || side == .Some(.Bottom)
+    let align: ui.Align = match side { .Some(.Left) => .Start, .Some(.Right) => .End, _ => .Center }
+    let justify: ui.Justify = match side { .Some(.Top) => .Start, .Some(.Bottom) => .End, _ => .Center }
+    let paint = match spec.backdrop {
+        .Blur => hero.core.soft_mix(t.backdrop, 0.6)
+        .Transparent => clear()
+        .Opaque => t.backdrop
+    }
+    let scrim = ui.Style {
+        overlay: true, blocks_input: true, bg: .Some(ink(for_blend(paint, t.background)))
+        frost: if spec.backdrop == .Blur { 1.0 } else { 0.0 }
+        fade_enter: true, fade_exit: true, transition: .Curve(motion.GLIDE.enter)
+    }
+    let outside = if spec.dismiss_outside { v.id_at(key, 0).child("backdrop") } else { ui.Id.none() }
+    v.stack_at(key, 0, ui.Box { h: .Fill, style: v.style(scrim) }) { mut v =>
+        if spec.dismiss_outside { let _ = dismiss_target(mut v, "backdrop", "Dismiss dialog", dismiss.clone()) }
+    }
+    let shift: f32 = match side { .Some(.Top) => -24.0, .Some(.Bottom) => 24.0, .None => 12.0, _ => 0.0 }
+    let entrance = layer_motion(if side.is_none() { motion.POP } else { motion.MORPH }, shift)
+    v.stack(key, ui.Box { h: .Fill, style: v.style(entrance) }) { mut v =>
+        v.col("place", ui.Box { h: .Fill, align, justify }) { mut v =>
+            let base = floating(t, t.radius * 2.0, if side.is_none() { motion.POP } else { motion.MORPH }, true).with_focus_for(outside)
+            let panel = ui.Style { clip_children: true, ..base }
+            let h: ui.Sizing = if side.is_none() { .Hug } else if wide { .Fixed(height) } else { .Fill }
+            let w: ui.Sizing = if wide { .Fill } else { .Fixed(width) }
+            v.col("panel", ui.Box { w, h, max_h: vh, pad: ui.Insets.all(spec.padding), gap: spec.gap, style: v.style(panel) }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, dismiss.clone())
+                if !title.is_empty() || spec.close_button || spec.header_icon.is_some() {
+                    v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        if spec.header_icon is .Some(icon) {
+                            let style = v.style(rounded(t.default))
+                            v.row("icon", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), justify: .Center, align: .Center, style }) { mut v =>
+                                hero_icon(mut v, "glyph", icon, 20.0, t.foreground, "")
+                            }
+                        }
+                        if !title.is_empty() { heading(mut v, "text", title, t, .H5) }
+                        v.spacer("gap", .Fill, .Hug)
+                        if spec.close_button { close_button(mut v, "close", "Close dialog", t, dismiss.clone()) }
+                    }
+                }
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Center a keyboard-isolated dialog over a viewport-sized page.
+pub fn modal<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, title: str, t: hero.theme.Theme, spec: Panel, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    dialog_layer(mut v, key, title, t, spec, .None, move dismiss, body)
+}
+
+/// Present a side sheet. Its primary dimension is limited to the viewport.
+pub fn drawer<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, title: str, side: DrawerSide, t: hero.theme.Theme, spec: Panel, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    dialog_layer(mut v, key, title, t, spec, .Some(side), move dismiss, body)
+}
+
+/// Content of a confirmation prompt.
+pub struct AlertDialog {
+    /// Background dimming, default Opaque.
+    pub backdrop: Backdrop = .Opaque
+    /// Decision being confirmed.
+    pub title: str
+    /// Consequences of confirmation.
+    pub detail: str
+    /// Confirm action label, default Delete.
+    pub confirm: str = "Delete"
+    /// Cancellation label, default Cancel.
+    pub cancel: str = "Cancel"
+    /// Use danger colors, enabled by default.
+    pub destructive: bool = true
+}
+
+/// Confirmation dialog. Outside clicks never confirm or discard a decision.
+pub fn alert_dialog<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, t: hero.theme.Theme, spec: AlertDialog, move dismiss: Msg, move confirm: Msg) {
+    let panel = Panel { backdrop: spec.backdrop, width: 448.0, padding: 24.0, dismiss_outside: false, close_button: true }
+    modal(mut v, key, spec.title, t, panel, dismiss.clone()) { mut v =>
+        text(mut v, "detail", spec.detail, t, Text { muted: true, width: .Fill })
+        v.row("actions", ui.Box { justify: .End, gap: 8.0 }) { mut v =>
+            button(mut v, "cancel", spec.cancel, t, Button { variant: .Tertiary }, dismiss.clone())
+            button(mut v, "confirm", spec.confirm, t, Button { variant: if spec.destructive { .Danger } else { .Primary } }, confirm.clone())
+        }
+    }
+}

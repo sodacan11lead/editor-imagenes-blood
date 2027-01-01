@@ -1,0 +1,158 @@
+/// Action surfaces. A single native button owns focus, keyboard, accessibility and pointer capture.
+namespace hero
+
+/// Position in a contiguous button group.
+@derive(Copy, Eq)
+pub enum ButtonEdge { Alone, First, Middle, Last, Top, Bottom }
+
+/// Button appearance, content and interaction state.
+@derive(Copy)
+pub struct Button {
+    /// Optional visual preview, default Rest uses native interaction.
+    pub preview: hero.core.Interaction = .Rest
+    /// Adjacent sides to flatten. Defaults to a standalone button.
+    pub edge: ButtonEdge = .Alone
+    /// Visual hierarchy, default Primary.
+    pub variant: hero.core.Variant = .Primary
+    /// Solid role, default Accent. Danger variants select their own role.
+    pub color: hero.core.Color = .Accent
+    /// Control density, default Md.
+    pub size: hero.core.Size = .Md
+    /// Corner treatment, default Full.
+    pub radius: hero.core.Radius = .Full
+    /// Disable input and dim the action. Default false.
+    pub disabled: bool = false
+    /// Show a progress arc and block duplicate submissions. Default false.
+    pub pending: bool = false
+    /// Leading or trailing Lucide glyph, absent by default.
+    pub icon: Option<hero.theme.IconName> = .None
+    /// Place the icon after the label. Default false.
+    pub trailing: bool = false
+    /// Use the label as the accessible name only. Default false.
+    pub icon_only: bool = false
+    /// Stretch to the available width. Default false.
+    pub full_width: bool = false
+}
+
+priv fn action_colors(t: hero.theme.Theme, spec: Button) -> (hero.core.RgbaColor, hero.core.RgbaColor, hero.core.RgbaColor, hero.core.RgbaColor) {
+    let c = if spec.variant == .Danger || spec.variant == .DangerSoft { hero.core.Color.Danger } else { spec.color }
+    let r = t.role(c)
+    let neutral_pressed = hero.core.mix_oklab(t.default, t.default_foreground, 0.10)
+    match spec.variant {
+        .Primary => (r.color, r.foreground, t.hover(c), hero.core.mix_oklab(r.color, hero.core.RgbaColor {}, 0.14))
+        .Secondary => (t.default, t.soft_foreground(c), t.hover(.Default), neutral_pressed)
+        .Tertiary => (t.default, t.foreground, t.hover(.Default), neutral_pressed)
+        .Outline => (clear(), t.default_foreground, t.soft(.Default, true), t.default)
+        .Ghost => (clear(), t.default_foreground, t.default, neutral_pressed)
+        .Danger => (r.color, r.foreground, t.hover(c), hero.core.mix_oklab(r.color, hero.core.RgbaColor {}, 0.14))
+        .DangerSoft => (t.soft(c, false), t.soft_foreground(c), t.soft(c, true), hero.core.soft_mix(r.color, 0.30))
+    }
+}
+
+/// Emit a labelled action. The stable native target is the child named action.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: hero.theme.Theme, spec: Button, move press: Msg) {
+    button_with_target(mut v, key, label, t, spec, move press) { mut _v => () }
+}
+
+/// Add scoped keyboard or hover handlers directly to the native button, preserving a single Tab stop.
+pub fn button_with_target<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: hero.theme.Theme, spec: Button, move press: Msg, bind: (mut ui.View<Msg>) -> ()) {
+    let (fill, fg, hover, down) = action_colors(t, spec)
+    let h = control_height(spec.size)
+    let size = control_font(t, spec.size)
+    let side = size + 2.0
+    let has_icon = spec.pending || spec.icon.is_some()
+    let only = spec.icon_only && has_icon
+    let padding: f32 = match spec.size { .Sm => 12.0, .Md => 16.0, .Lg => 20.0 }
+    let blocked = spec.disabled || spec.pending
+    let space = if has_icon && !only { side + 6.0 } else { 0.0 }
+    let tint = opacity(t, spec.disabled)
+    let width: ui.Sizing = if only { .Fixed(h) } else if spec.full_width { .Fill } else { .Hug }
+    let bg = match spec.preview { .Hover => hover, .Pressed => down, _ => fill }
+    let focus = spec.preview == .Focus && !blocked
+    let owner = v.scope_id().child(key).child("action")
+    let radius = if spec.radius == .Full { h * 0.5 } else { t.corner(spec.radius) }
+    let radii: Option<ui.CornerRadii> = match spec.edge {
+        .Alone => .None
+        .First => .Some(ui.CornerRadii { tl: radius, bl: radius })
+        .Middle => .Some(ui.CornerRadii {})
+        .Last => .Some(ui.CornerRadii { tr: radius, br: radius })
+        .Top => .Some(ui.CornerRadii { tl: radius, tr: radius })
+        .Bottom => .Some(ui.CornerRadii { bl: radius, br: radius })
+    }
+    let style = ui.Style {
+        font: font(size, ui.FACE_MEDIUM)
+        pad: ui.Insets { left: if only { 0.0 } else if spec.trailing { padding } else { padding + space },
+            right: if only { 0.0 } else if spec.trailing { padding + space } else { padding }, top: 0.0, bottom: 0.0 }
+        color: .Some(if only { ui.Color.clear() } else { ink(fg) }), bg: .Some(ink(for_blend(bg, t.surface)))
+        border: .Some(ink(t.border)), border_w: if spec.variant == .Outline { t.border_width } else { 0.0 }
+        focus_for: owner
+        radius, radii
+        hover_bg: .Some(ink(if blocked { fill } else { hover })), pressed_bg: .Some(ink(if blocked { fill } else { down }))
+        opacity: tint, text_trim: .Cap, text_align: .Some(.Center), transition: .Curve(motion.SNAP.enter)
+    }
+    let over = !blocked && v.is_hovered(owner)
+    let target: f32 = if blocked || spec.edge != .Alone || !continuous(v) { 1.0 }
+        else if spec.preview == .Pressed { 0.965 }
+        else if spec.preview == .Hover || over { 1.018 } else { 1.0 }
+    let zoom = v.spring(key, target, motion.SNAP)
+    let outset = if focus { t.ring_offset + 2.0 } else { 0.0 }
+    let wrapper = if focus { ui.Style { radius: radius + outset, border_w: 2.0, border: .Some(ink(t.focus)), scale: zoom } }
+        else { ui.Style { scale: zoom } }
+    let outer = if only && focus { ui.Sizing.Fixed(h + 2.0 * outset) } else { width }
+    v.stack(key, ui.Box { w: outer, h: .Fixed(h + 2.0 * outset), pad: ui.Insets.all(outset), style: v.style(wrapper) }) { mut v =>
+        let name = if label.is_empty() { "Action" } else { label }
+        v.button_box("action", name, width, .Fixed(h), v.style(style), move press)
+        v.describe(disabled_flag(blocked), if spec.pending { "Busy" } else { "" })
+        if !blocked { bind(mut v) }
+        if has_icon {
+            let justify: ui.Justify = if only { .Center } else if spec.trailing { .End } else { .Start }
+            v.row("mark", ui.Box { h: .Fill, align: .Center, justify, pad: ui.Insets.xy(if only { 0.0 } else { padding }, 0.0) }) { mut v =>
+                v.decorative()
+                if spec.pending { spinner_ink(mut v, "busy", side, fg) }
+                else if spec.icon is .Some(icon) { hero_icon(mut v, "icon", icon, side, hero.core.soft_mix(fg, tint), "") }
+            }
+        }
+    }
+}
+
+/// Named close action with a Lucide X and a compact target.
+pub fn close_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, t: hero.theme.Theme, move press: Msg) {
+    button(mut v, key, if label.is_empty() { "Close" } else { label }, t,
+        Button { variant: .Tertiary, size: .Sm, icon: .Some(.X), icon_only: true }, move press)
+}
+
+/// A horizontal or vertical group of related actions.
+@inline
+pub fn button_group<Msg>(mut v: ui.View<Msg>, key: str, direction: hero.core.Orientation, body: (mut ui.View<Msg>) -> ()) {
+    let layout = ui.Box { w: .Hug, align: .Center, gap: 1.0 }
+    axis(mut v, key, direction == .Vertical, layout) { mut v => body(mut v) }
+}
+
+/// Optional pointer tracking for an interruptible press animation.
+@derive(Copy, Eq)
+pub enum PressEvent {
+    /// Start a captured pointer press.
+    Down
+    /// Release inside, keyboard or accessibility activation.
+    Activate
+    /// Drop capture without activation.
+    Cancel
+}
+
+/// Action exposing pointer-down state as well as activation. Set held on Down and clear it
+/// on Activate or Cancel. The native button remains the sole keyboard and screen-reader target.
+pub fn pressable<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, label: str, held: bool, t: hero.theme.Theme, spec: Button, send: (PressEvent) -> Msg) {
+    let control = Button { preview: if held { .Pressed } else { spec.preview }, ..spec }
+    button_with_target(mut v, key, label, t, control, send(.Activate)) { mut v =>
+        v.on_drag { event =>
+            let r = event.rect
+            let inside = event.x >= r.x && event.x < r.x + r.w && event.y >= r.y && event.y < r.y + r.h
+            match event.kind {
+                .Start => .Some(send(.Down))
+                .Move => if held != inside { .Some(send(if inside { .Down } else { .Cancel })) } else { .None }
+                .End => .Some(send(if inside { .Activate } else { .Cancel }))
+                .Cancel => .Some(send(.Cancel))
+            }
+        }
+    }
+}

@@ -1,0 +1,123 @@
+/// Status, identity and scroll boundaries.
+namespace hero
+
+/// Semantic alert content.
+pub struct Alert {
+    /// Short announcement.
+    pub title: str
+    /// Optional supporting information, empty by default.
+    pub description: str = ""
+    /// Status, default neutral.
+    pub color: hero.core.Color = .Default
+    /// Optional override of the status glyph.
+    pub icon: Option<hero.theme.IconName> = .None
+    /// Corner radius in points, default 12.
+    pub radius: f32 = 12.0
+}
+
+priv fn status_icon(role: hero.core.Color) -> hero.theme.IconName {
+    match role { .Success => .CircleCheck, .Warning => .TriangleAlert, .Danger => .CircleAlert, _ => .Info }
+}
+
+/// Status alert with an optional, explicitly named dismissal action.
+pub fn alert<Msg>(mut v: ui.View<Msg>, key: str, t: hero.theme.Theme, spec: Alert, move dismiss: Option<Msg>) {
+    let tint = t.soft_foreground(spec.color)
+    let base = solid(t.surface, spec.radius).with_border(t.border_width, ink(t.border))
+    v.row(key, ui.Box { gap: 12.0, pad: ui.Insets.all(14.0), style: v.style(base) }) { mut v =>
+        hero_icon(mut v, "icon", spec.icon ?? status_icon(spec.color), 18.0, tint, "")
+        v.col("content", ui.Box { gap: 4.0 }) { mut v =>
+            caption(mut v, "title", spec.title, tint, t.font_sm, ui.FACE_SEMIBOLD)
+            v.describe_heading()
+            if !spec.description.is_empty() { text(mut v, "detail", spec.description, t, Text { muted: true, width: .Fill }) }
+        }
+        if move dismiss is .Some(action) { close_button(mut v, "close", "Dismiss alert", t, move action) }
+    }
+    v.describe(ui.READ_ONLY, spec.title)
+}
+
+/// Avatar with an optional caller-managed image and a grapheme-safe initials fallback.
+@derive(Copy)
+pub struct Avatar {
+    /// Diameter in points, default 40.
+    pub size: f32 = 40.0
+    /// Fallback color, default neutral.
+    pub color: hero.core.Color = .Default
+    /// Window-local texture. Absent by default.
+    pub image: Option<ui.ImageId> = .None
+    /// Optional surrounding ring for overlapping groups, default 0.
+    pub ring: f32 = 0.0
+}
+
+priv fn initials(name: str) -> str {
+    let value = name.trim_view()
+    if value.len() == 0 { return "" }
+    if value.starts_with("+") { return value.to_owned() }
+    let first = std.text.next_grapheme(value, 0)
+    let out = value[0..first].clone()
+    let last: u64 = 0
+    let gap = false
+    for (offset, ch) in value.char_indices() {
+        if std.text.is_whitespace(ch) { gap = true }
+        else if gap {
+            gap = false
+            last = offset
+        }
+    }
+    if last > 0 { out.push(value[last..std.text.next_grapheme(value, last)]) }
+    move out
+}
+
+/// Render an image, initials or a user glyph, retaining the full name for accessibility.
+pub fn avatar<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: hero.theme.Theme, spec: Avatar) {
+    let size = std.f32.max(12.0, spec.size)
+    let role = t.role(spec.color)
+    let st = ui.Style { corners: .Circle, bg: .Some(ink(role.color)), clip_children: true, border_w: spec.ring, border: .Some(ink(t.surface)) }
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), justify: .Center, align: .Center, style: v.style(st) }) { mut v =>
+        if spec.image is .Some(image) { v.image("photo", ui.Size { w: size, h: size }, image) }
+        else {
+            let fallback = initials(name)
+            if fallback.is_empty() { hero_icon(mut v, "person", .User, size * 0.55, role.foreground, "User") }
+            else { caption(mut v, "initials", fallback, role.foreground, size * 0.38, ui.FACE_SEMIBOLD) }
+        }
+    }
+    v.describe(ui.READ_ONLY, name)
+}
+
+/// Overlapping avatars with a final count for identities beyond the visible limit.
+pub fn avatar_group<Msg>(mut v: ui.View<Msg>, key: str, names: [str], limit: u64, t: hero.theme.Theme, size: f32) {
+    let count = std.num.min(limit, names.len())
+    let roles = [hero.core.Color.Accent, hero.core.Color.Success, hero.core.Color.Warning, hero.core.Color.Default]
+    v.row(key, ui.Box { w: .Hug, align: .Center }) { mut v =>
+        for i in 0..count {
+            let last = i + 1 == names.len()
+            v.row_ix(i, ui.Box { w: .Fixed(if last { size } else { size * 0.78 }) }) { mut v =>
+                avatar(mut v, "avatar", names[i], t, Avatar { color: roles[i % 4], size, ring: 1.5 })
+            }
+        }
+        if names.len() > count { avatar(mut v, "extra", "+${names.len() - count}", t, Avatar { size, ring: 1.5 }) }
+    }
+}
+
+/// A horizontal or vertical hairline within the supplied parent.
+pub fn separator<Msg>(mut v: ui.View<Msg>, key: str, direction: hero.core.Orientation, t: hero.theme.Theme) {
+    let horizontal = direction == .Horizontal
+    v.rect(key, ui.Box { w: if horizontal { .Fill } else { .Fixed(t.border_width) },
+        h: if horizontal { .Fixed(t.border_width) } else { .Fill }, style: v.style(solid(t.separator, 0.0)) })
+    v.decorative()
+}
+
+/// Scrollable body with stationary, noninteractive gradient edges.
+pub fn scroll_shadow<Msg>(mut v: ui.View<Msg>, key: str, t: hero.theme.Theme, size: ui.Size, fade: f32, body: (mut ui.View<Msg>) -> ()) {
+    let h = std.f32.min(std.f32.max(0.0, fade), size.h * 0.5)
+    let c = ink(t.background)
+    let transparent = c.with_alpha(0.0)
+    v.stack(key, ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v =>
+        v.scroll("scroll", ui.Box { h: .Fill }) { mut v => body(mut v) }
+        v.col("fade", ui.Box { h: .Fill }) { mut v =>
+            v.decorative()
+            v.rect("start", ui.Box { h: .Fixed(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: c, to: transparent, vertical: true }) }) })
+            v.spacer("middle", .Fill, .Fill)
+            v.rect("end", ui.Box { h: .Fixed(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: transparent, to: c, vertical: true }) }) })
+        }
+    }
+}

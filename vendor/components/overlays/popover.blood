@@ -1,0 +1,140 @@
+/// Collision-aware overlays (flip/shift local; ver parche 0.0.24).
+namespace hero
+
+/// Position, dimensions and modality of a popover.
+@derive(Copy)
+pub struct Popover {
+    /// Trigger rectangle in root coordinates, default the origin.
+    pub anchor: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    /// Preferred side, default BottomStart.
+    pub placement: hero.core.Placement = .BottomStart
+    /// Desired width, default 256 points.
+    pub width: f32 = 256.0
+    /// Height estimate and upper bound, default 160 points.
+    pub height: f32 = 160.0
+    /// Trigger gap, default 6 points.
+    pub offset: f32 = 6.0
+    /// Content inset, default 12 points.
+    pub padding: f32 = 12.0
+    /// Capture outside presses to dismiss, enabled by default.
+    pub dismiss_outside: bool = true
+}
+
+// Parche local 0.0.24: ui.Placement/ui.PtRect/ui.resolve_anchor se
+// eliminaron de pkg/ui; la resolución flip/shift se hace aquí en f32.
+priv fn side_of(p: hero.core.Placement, rtl: bool) -> u64 {
+    // 0 abajo, 1 arriba, 2 izquierda, 3 derecha
+    match p {
+        .Top | .TopStart | .TopLeft | .TopEnd | .TopRight => 1
+        .Left | .LeftTop | .LeftBottom => 2
+        .Right | .RightTop | .RightBottom => 3
+        .Start | .StartTop | .StartBottom => if rtl { 3 } else { 2 }
+        .End | .EndTop | .EndBottom => if rtl { 2 } else { 3 }
+        _ => 0
+    }
+}
+
+priv fn align_of(p: hero.core.Placement, rtl: bool) -> u64 {
+    // 0 inicio, 1 centro, 2 fin (eje cruzado)
+    match p {
+        .Top | .Bottom | .Left | .Right | .Start | .End => 1
+        .TopStart | .BottomStart => if rtl { 2 } else { 0 }
+        .TopEnd | .BottomEnd => if rtl { 0 } else { 2 }
+        .TopLeft | .BottomLeft | .LeftTop | .RightTop | .StartTop | .EndTop => 0
+        _ => 2
+    }
+}
+
+/// Flip on the main axis and shift on the cross axis. Clamp oversized panels before placement.
+pub fn Popover.resolve(p: Popover, viewport: ui.Size, rtl: bool) -> ui.Rect {
+    let a = p.anchor
+    let margin = 8.0
+    let w = std.f32.max(64.0, std.f32.min(p.width, viewport.w - margin * 2.0))
+    let h = std.f32.max(64.0, std.f32.min(p.height, viewport.h - margin * 2.0))
+    let side = side_of(p.placement, rtl)
+    let align = align_of(p.placement, rtl)
+    let x = 0.0
+    let y = 0.0
+    if side == 0 || side == 1 {
+        let below = a.y + a.h + p.offset
+        let above = a.y - p.offset - h
+        y = if side == 0 {
+            if below + h <= viewport.h - margin || above < margin { below } else { above }
+        } else {
+            if above >= margin || below + h > viewport.h - margin { above } else { below }
+        }
+        x = match align {
+            0 => a.x
+            2 => a.x + a.w - w
+            _ => a.x + (a.w - w) / 2.0
+        }
+    } else {
+        let right = a.x + a.w + p.offset
+        let left = a.x - p.offset - w
+        x = if side == 3 {
+            if right + w <= viewport.w - margin || left < margin { right } else { left }
+        } else {
+            if left >= margin || right + w > viewport.w - margin { left } else { right }
+        }
+        y = match align {
+            0 => a.y
+            2 => a.y + a.h - h
+            _ => a.y + (a.h - h) / 2.0
+        }
+    }
+    let cx = std.f32.clamp(x, margin, std.f32.max(margin, viewport.w - margin - w))
+    let cy = std.f32.clamp(y, margin, std.f32.max(margin, viewport.h - margin - h))
+    ui.Rect.new(cx, cy, w, h)
+}
+
+/// Place a floating panel as the last child of the viewport stack. Omit it when closed.
+pub fn popover<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, t: hero.theme.Theme, spec: Popover, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    let pos = spec.resolve(ui.Size { w: v.width(), h: v.height() }, v.rtl())
+    let layer = ui.Style { blocks_input: spec.dismiss_outside, ..layer_motion(motion.POP, 0.0) }
+    v.stack(key, ui.Box { h: .Fill, style: v.style(layer) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, dismiss.clone())
+        let outside = if spec.dismiss_outside { dismiss_target(mut v, "outside", "Dismiss popover", dismiss.clone()) }
+            else { ui.Id.none() }
+        v.col("place", ui.Box { h: .Fill, pad: ui.Insets { left: pos.x, top: pos.y } }) { mut v =>
+            let base = floating(t, t.radius * 2.0, motion.POP, spec.dismiss_outside)
+            let panel = ui.Style { clip_children: true, focus_for: outside, ..base }
+            v.col("panel", ui.Box { w: .Fixed(pos.w), max_h: pos.h, gap: 8.0, pad: ui.Insets.all(spec.padding), style: v.style(panel) }) { mut v =>
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// Nonblocking rich preview. Hover or focus can keep it mounted while the user moves into the card.
+pub fn hover_card<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, t: hero.theme.Theme, spec: Popover, move dismiss: Msg, body: (mut ui.View<Msg>) -> ()) {
+    popover(mut v, key, t, Popover { dismiss_outside: false, ..spec }, move dismiss, body)
+}
+
+/// Tooltip panel. Use hover_target or a focused trigger to control presence.
+pub fn tooltip<Msg: std.Clone + std.Storable>(mut v: ui.View<Msg>, key: str, message: str, t: hero.theme.Theme, spec: Popover, move dismiss: Msg) {
+    let size = v.measure_text(message, font(t.font_xs, ui.FACE_MEDIUM)) + 24.0
+    let tip = Popover { width: size, height: 40.0, padding: 10.0, dismiss_outside: false, ..spec }
+    popover(mut v, key, t, tip, move dismiss) { mut v =>
+        text(mut v, "text", message, t, Text { size: t.font_xs, face: ui.FACE_MEDIUM, width: .Fill })
+    }
+}
+
+/// Mouse and keyboard intents for hover-triggered content.
+@derive(Copy)
+pub enum HoverEvent {
+    /// Entered the trigger. The supplied bounds are in viewport points.
+    Enter { rect: ui.Rect }
+    /// Pointer or focus left the interactive area.
+    Leave
+}
+
+/// Attach after a named trigger. Handles keyboard focus, pointer entry and cancellation.
+pub fn hover_target<Msg>(mut v: ui.View<Msg>, visible: bool, send: (HoverEvent) -> Msg) {
+    v.on_input { move e =>
+        match e.kind {
+            .Focus | .Move => if visible { .Pass } else { .Send(send(.Enter(e.rect))) }
+            .Leave | .Blur | .Cancel => if visible { .Send(send(.Leave)) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}

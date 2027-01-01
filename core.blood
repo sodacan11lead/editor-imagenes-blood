@@ -1,0 +1,416 @@
+namespace editor_imagenes_blood
+
+/// Rectángulo en píxeles (x, y, ancho, alto), ya recortado a la imagen.
+@derive(Copy, Eq, Show)
+pub struct Region {
+    pub x: u64
+    pub y: u64
+    pub w: u64
+    pub h: u64
+}
+
+/// Normaliza dos esquinas cualesquiera a una región dentro de `iw` x `ih`.
+/// Devuelve `.None` si el área es vacía.
+pub fn region_from_corners(x0: u64, y0: u64, x1: u64, y1: u64, iw: u64, ih: u64) -> Option<Region> {
+    let left = std.num.min(x0, x1)
+    let top = std.num.min(y0, y1)
+    let right = std.num.min(std.num.max(x0, x1), iw)
+    let bottom = std.num.min(std.num.max(y0, y1), ih)
+    if right <= left || bottom <= top { return .None }
+    .Some(Region { x: left, y: top, w: right - left, h: bottom - top })
+}
+
+/// Recorta píxeles RGBA (`iw` x `ih`) a `r`. La salida es RGBA nuevo.
+pub fn crop_rgba(pixels: [u8], iw: u64, r: Region) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for row in 0..r.h {
+        let start = ((r.y + row) * iw + r.x) * 4
+        for i in 0..r.w * 4 {
+            out.push(pixels[start + i])
+        }
+    }
+    move out
+}
+
+/// Censura `r` con negro opaco, in situ.
+pub fn censor_black(mut pixels: Vec<u8>, iw: u64, r: Region) {
+    for row in 0..r.h {
+        for col in 0..r.w {
+            let off = ((r.y + row) * iw + r.x + col) * 4
+            pixels[off] = 0u8
+            pixels[off + 1] = 0u8
+            pixels[off + 2] = 0u8
+            pixels[off + 3] = 255u8
+        }
+    }
+}
+
+/// Censura `r` pixelando en bloques de `block` píxeles (color promedio), in situ.
+pub fn censor_pixelate(mut pixels: Vec<u8>, iw: u64, r: Region, block: u64) {
+    let step = if block == 0 { 16u64 } else { block }
+    let by: u64 = 0
+    while by < r.h {
+        let bh = std.num.min(step, r.h - by)
+        let bx: u64 = 0
+        while bx < r.w {
+            let bw = std.num.min(step, r.w - bx)
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            for row in 0..bh {
+                for col in 0..bw {
+                    let off = ((r.y + by + row) * iw + r.x + bx + col) * 4
+                    sr += pixels[off].to_u64()
+                    sg += pixels[off + 1].to_u64()
+                    sb += pixels[off + 2].to_u64()
+                }
+            }
+            let n = bw * bh
+            let ar = (sr / n).to_u8()
+            let ag = (sg / n).to_u8()
+            let ab = (sb / n).to_u8()
+            for row in 0..bh {
+                for col in 0..bw {
+                    let off = ((r.y + by + row) * iw + r.x + bx + col) * 4
+                    pixels[off] = ar
+                    pixels[off + 1] = ag
+                    pixels[off + 2] = ab
+                    pixels[off + 3] = 255u8
+                }
+            }
+            bx += step
+        }
+        by += step
+    }
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { b[at].to_u64() * 256 + b[at + 1].to_u64() }
+priv fn be32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() * 16777216 + b[at + 1].to_u64() * 65536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+}
+
+priv fn tiff16(t: [u8], little: bool, at: u64) -> u64 {
+    if little { t[at].to_u64() + t[at + 1].to_u64() * 256 } else { be16(t, at) }
+}
+
+priv fn tiff32(t: [u8], little: bool, at: u64) -> u64 {
+    if little {
+        t[at].to_u64() + t[at + 1].to_u64() * 256 + t[at + 2].to_u64() * 65536 + t[at + 3].to_u64() * 16777216
+    } else { be32(t, at) }
+}
+
+/// Orientación EXIF (1-8) desde un bloque TIFF (JPEG APP1 tras "Exif\0\0" o PNG eXIf).
+/// Devuelve 1 si no hay orientación válida.
+pub fn exif_orientation_from_tiff(t: [u8]) -> u64 {
+    if t.len() < 8 { return 1 }
+    let little = t[0] == 73u8 && t[1] == 73u8
+    let big = t[0] == 77u8 && t[1] == 77u8
+    if !little && !big { return 1 }
+    if tiff16(t, little, 2) != 42 { return 1 }
+    let ifd = tiff32(t, little, 4)
+    if ifd + 2 > t.len() { return 1 }
+    let count = tiff16(t, little, ifd)
+    for i in 0..count {
+        let entry = ifd + 2 + i * 12
+        if entry + 12 > t.len() { return 1 }
+        if tiff16(t, little, entry) == 274 {
+            let value = tiff16(t, little, entry + 8)
+            if value >= 1 && value <= 8 { return value }
+            return 1
+        }
+    }
+    1
+}
+
+/// Orientación EXIF de un JPEG (segmento APP1) o PNG (chunk eXIf); 1 si no hay.
+pub fn exif_orientation(bytes: [u8]) -> u64 {
+    if bytes.len() >= 4 && bytes[0] == 255u8 && bytes[1] == 216u8 {
+        let pos: u64 = 2
+        while pos + 4 <= bytes.len() {
+            if bytes[pos] != 255u8 { return 1 }
+            let marker = bytes[pos + 1]
+            if marker == 218u8 || marker == 217u8 { return 1 }
+            let seg_len = be16(bytes, pos + 2)
+            if seg_len < 2 || pos + 2 + seg_len > bytes.len() { return 1 }
+            if marker == 225u8 && seg_len >= 8
+                && bytes[pos + 4] == 69u8 && bytes[pos + 5] == 120u8
+                && bytes[pos + 6] == 105u8 && bytes[pos + 7] == 102u8 {
+                return exif_orientation_from_tiff(bytes[pos + 10..pos + 2 + seg_len])
+            }
+            pos += 2 + seg_len
+        }
+        return 1
+    }
+    if bytes.len() >= 8 && bytes[0] == 137u8 && bytes[1] == 80u8 {
+        let pos: u64 = 8
+        while pos + 12 <= bytes.len() {
+            let chunk_len = be32(bytes, pos)
+            if pos + 12 + chunk_len > bytes.len() { return 1 }
+            if bytes[pos + 4] == 101u8 && bytes[pos + 5] == 88u8
+                && bytes[pos + 6] == 73u8 && bytes[pos + 7] == 102u8 {
+                return exif_orientation_from_tiff(bytes[pos + 8..pos + 8 + chunk_len])
+            }
+            pos += 12 + chunk_len
+        }
+    }
+    1
+}
+
+/// Aplica la orientación EXIF a píxeles RGBA. Devuelve (píxeles, ancho, alto) nuevos.
+pub fn apply_orientation(pixels: [u8], iw: u64, ih: u64, orientation: u64) -> (Vec<u8>, u64, u64) {
+    if orientation <= 1 || orientation > 8 || iw == 0 || ih == 0 {
+        let copy: Vec<u8> = []
+        for b in pixels { copy.push(b) }
+        return (move copy, iw, ih)
+    }
+    let swap = orientation >= 5
+    let ow = if swap { ih } else { iw }
+    let oh = if swap { iw } else { ih }
+    let out: Vec<u8> = []
+    for y in 0..oh {
+        for x in 0..ow {
+            let sx: u64 = 0
+            let sy: u64 = 0
+            match orientation {
+                2 => { sx = iw - 1 - x; sy = y }
+                3 => { sx = iw - 1 - x; sy = ih - 1 - y }
+                4 => { sx = x; sy = ih - 1 - y }
+                5 => { sx = y; sy = x }
+                6 => { sx = y; sy = ih - 1 - x }
+                7 => { sx = iw - 1 - y; sy = ih - 1 - x }
+                _ => { sx = iw - 1 - y; sy = x }
+            }
+            let off = (sy * iw + sx) * 4
+            out.push(pixels[off])
+            out.push(pixels[off + 1])
+            out.push(pixels[off + 2])
+            out.push(pixels[off + 3])
+        }
+    }
+    (move out, ow, oh)
+}
+
+/// ¿El archivo trae metadatos? JPEG: APP0/APP1/APP2/COM antes del scan.
+/// PNG: chunks de texto/EXIF/tiempo/perfil. WebP: EXIF/XMP. GIF: comentarios.
+pub fn has_metadata(bytes: [u8]) -> bool {
+    if bytes.len() >= 4 && bytes[0] == 255u8 && bytes[1] == 216u8 {
+        let pos: u64 = 2
+        while pos + 4 <= bytes.len() {
+            if bytes[pos] != 255u8 { return false }
+            let marker = bytes[pos + 1]
+            if marker == 218u8 || marker == 217u8 { return false }
+            if marker == 224u8 || marker == 225u8 || marker == 226u8 || marker == 254u8 {
+                return true
+            }
+            let seg_len = be16(bytes, pos + 2)
+            if seg_len < 2 { return false }
+            pos += 2 + seg_len
+        }
+        return false
+    }
+    if bytes.len() >= 8 && bytes[0] == 137u8 && bytes[1] == 80u8 {
+        let pos: u64 = 8
+        while pos + 12 <= bytes.len() {
+            let chunk_len = be32(bytes, pos)
+            let a = bytes[pos + 4]
+            let b = bytes[pos + 5]
+            let c = bytes[pos + 6]
+            let d = bytes[pos + 7]
+            let is_text = (a == 116u8 && b == 69u8 && c == 88u8 && d == 116u8)
+                || (a == 105u8 && b == 84u8 && c == 88u8 && d == 116u8)
+                || (a == 122u8 && b == 84u8 && c == 88u8 && d == 116u8)
+            let is_exif = a == 101u8 && b == 88u8 && c == 73u8 && d == 102u8
+            let is_time = a == 116u8 && b == 73u8 && c == 77u8 && d == 69u8
+            let is_iccp = a == 105u8 && b == 67u8 && c == 67u8 && d == 80u8
+            if is_text || is_exif || is_time || is_iccp { return true }
+            if pos + 12 + chunk_len > bytes.len() { return false }
+            pos += 12 + chunk_len
+        }
+        return false
+    }
+    if bytes.len() >= 12 && bytes[0] == 82u8 && bytes[8] == 87u8 {
+        let pos: u64 = 12
+        while pos + 8 <= bytes.len() {
+            let chunk_len = bytes[pos + 4].to_u64() + bytes[pos + 5].to_u64() * 256
+                + bytes[pos + 6].to_u64() * 65536 + bytes[pos + 7].to_u64() * 16777216
+            let is_exif = bytes[pos] == 69u8 && bytes[pos + 1] == 88u8
+            let is_xmp = bytes[pos] == 88u8 && bytes[pos + 1] == 77u8
+            if is_exif || is_xmp { return true }
+            pos += 8 + chunk_len + (chunk_len % 2)
+        }
+    }
+    false
+}
+
+/// Decodifica cualquier formato soportado, aplica la rotación EXIF y devuelve
+/// (píxeles RGBA, ancho, alto). Los metadatos se descartan aquí: nunca se copian.
+pub fn load_clean(bytes: [u8]) -> (Vec<u8>, u64, u64) fails { image.Error } {
+    let orientation = exif_orientation(bytes)
+    let img = image.decode(bytes, image.Caps.default())?
+    apply_orientation(img.pixels.view_of(), img.w.to_u64(), img.h.to_u64(), orientation)
+}
+
+/// Codifica a PNG o JPEG (según `jpeg`) desde píxeles: el archivo nace sin
+/// EXIF, GPS, miniaturas, comentarios ni perfiles, porque nunca se copiaron.
+pub fn encode_clean(pixels: Vec<u8>, w: u64, h: u64, jpeg: bool) -> Vec<u8> fails { image.Error } {
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: pixels.clone() }
+    if jpeg { strip_jpeg_headers(move image.jpeg_encode_420(img, 92u32)?) } else { image.png_encode(img)? }
+}
+
+/// Quita segmentos APPn/COM de un JPEG recién codificado (p. ej. la cabecera
+/// JFIF APP0): el archivo guardado no lleva ningún segmento de metadatos.
+pub fn strip_jpeg_headers(move bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < 4 || bytes[0] != 255u8 || bytes[1] != 216u8 { return move bytes }
+    let out: Vec<u8> = [255u8, 216u8]
+    let pos: u64 = 2
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 255u8 { break }
+        let marker = bytes[pos + 1]
+        if marker == 218u8 {
+            for i in pos..bytes.len() { out.push(bytes[i]) }
+            return move out
+        }
+        let seg_len = be16(bytes.view_of(), pos + 2)
+        if seg_len < 2 || pos + 2 + seg_len > bytes.len() { break }
+        let is_meta = (marker >= 224u8 && marker <= 239u8) || marker == 254u8
+        if !is_meta {
+            for i in pos..pos + 2 + seg_len { out.push(bytes[i]) }
+        }
+        pos += 2 + seg_len
+    }
+    move bytes
+}
+
+/// Tipo de censura para una región pendiente.
+@derive(Copy, Eq, Show)
+pub enum CensorKind { Black, Pixelate, Blur }
+
+/// Región de censura pendiente de aplicar (varias antes de confirmar).
+@derive(Copy, Eq, Show)
+pub struct PendingRegion {
+    pub rect: Region
+    pub kind: CensorKind
+    pub strength: u64
+}
+
+/// Aplica todas las regiones pendientes en orden, in situ.
+pub fn apply_pending(mut pixels: Vec<u8>, iw: u64, ih: u64, pending: [PendingRegion]) {
+    for i in 0..pending.len() {
+        let p = pending[i]
+        match p.kind {
+            .Black => censor_black(mut pixels, iw, p.rect)
+            .Pixelate => censor_pixelate(mut pixels, iw, p.rect, p.strength)
+            .Blur => censor_blur(mut pixels, iw, ih, p.rect, p.strength)
+        }
+    }
+}
+
+/// Censura `r` con desenfoque gaussiano separable de radio `radius`
+/// (sigma ≈ radius/2), in situ. Solo se escribe dentro de `r`; el
+/// muestreo lee también fuera de `r` para que el borde no deje halo.
+pub fn censor_blur(mut pixels: Vec<u8>, iw: u64, ih: u64, r: Region, radius: u64) {
+    let rad = if radius == 0 { 12u64 } else { radius }
+    if iw == 0 || ih == 0 || r.w == 0 || r.h == 0 { return }
+    // Kernel gaussiano discreto con pesos enteros (exp aprox. por tabla
+    // de coseno no: se usa 2^-((d/sigma)^2) vía desplazamientos no es
+    // viable; pesos = (rad+1-|d|)^2 da una campana suave tipo gaussiana).
+    let span = rad * 2 + 1
+    let weights: Vec<u64> = []
+    let wsum: u64 = 0
+    for i in 0..span {
+        let d = if i < rad { rad - i } else { i - rad }
+        let base = rad + 1 - d
+        let wgt = base * base
+        weights.push(wgt)
+        wsum += wgt
+    }
+    let src = pixels.clone()
+    // Pasada horizontal sobre la región ampliada en vertical.
+    let y0 = if r.y > rad { r.y - rad } else { 0u64 }
+    let y1 = std.num.min(ih, r.y + r.h + rad)
+    let tmp: Vec<u8> = []
+    for y in y0..y1 {
+        for x in r.x..r.x + r.w {
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            for i in 0..span {
+                let sx = if x + i < rad { 0u64 } else { std.num.min(iw - 1, x + i - rad) }
+                let off = (y * iw + sx) * 4
+                sr += src[off].to_u64() * weights[i]
+                sg += src[off + 1].to_u64() * weights[i]
+                sb += src[off + 2].to_u64() * weights[i]
+            }
+            tmp.push((sr / wsum).to_u8())
+            tmp.push((sg / wsum).to_u8())
+            tmp.push((sb / wsum).to_u8())
+            tmp.push(255u8)
+        }
+    }
+    // Pasada vertical: escribe solo dentro de `r`.
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let sr: u64 = 0
+            let sg: u64 = 0
+            let sb: u64 = 0
+            for i in 0..span {
+                let sy = if y + i < rad { 0u64 } else { std.num.min(ih - 1, y + i - rad) }
+                let row = if sy < y0 { 0u64 } else if sy >= y1 { y1 - y0 - 1 } else { sy - y0 }
+                let off = (row * r.w + (x - r.x)) * 4
+                sr += tmp[off].to_u64() * weights[i]
+                sg += tmp[off + 1].to_u64() * weights[i]
+                sb += tmp[off + 2].to_u64() * weights[i]
+            }
+            let off = (y * iw + x) * 4
+            pixels[off] = (sr / wsum).to_u8()
+            pixels[off + 1] = (sg / wsum).to_u8()
+            pixels[off + 2] = (sb / wsum).to_u8()
+            pixels[off + 3] = 255u8
+        }
+    }
+}
+
+/// Carpeta de una ruta ("" si no hay separador). Acepta / y \.
+pub fn parent_dir(path: str) -> str {
+    let bs: [u8] = path
+    let cut: u64 = 0
+    let found = false
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 || bs[i] == 92u8 { cut = i; found = true }
+    }
+    if !found { return "" }
+    if cut == 0 { return path[0..1].clone() }
+    path[0..cut].clone()
+}
+
+/// Nombre de archivo de una ruta (tras el último separador).
+pub fn base_name(path: str) -> str {
+    let bs: [u8] = path
+    let start: u64 = 0
+    for i in 0..bs.len() {
+        if bs[i] == 47u8 || bs[i] == 92u8 { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// Nombre automático de copia limpia: foto.jpg -> foto-limpia.png
+/// (o .jpg si `jpeg`). Sin ruta: solo el nombre.
+pub fn clean_name(path: str, jpeg: bool) -> str {
+    let name = base_name(path)
+    let bs: [u8] = name
+    let stem_end = name.len()
+    for i in 0..bs.len() {
+        if bs[i] == 46u8 && i > 0 { stem_end = i }
+    }
+    let stem = if stem_end == 0 { "imagen" } else { name[0..stem_end] }
+    if jpeg { "${stem}-limpia.jpg" } else { "${stem}-limpia.png" }
+}
+
+/// Une carpeta y nombre con el separador que ya use la carpeta.
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.len() == 0 { return name.clone() }
+    let bs: [u8] = dir
+    let last = bs[dir.len() - 1]
+    if last == 47u8 || last == 92u8 { return "${dir}${name}" }
+    if dir.contains("\\") { "${dir}\\${name}" } else { "${dir}/${name}" }
+}

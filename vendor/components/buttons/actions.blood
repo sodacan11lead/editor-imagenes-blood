@@ -1,0 +1,107 @@
+/// Named inline actions and compact navigation controls.
+namespace hero
+
+/// Pressable state with native selection semantics and a semantic tint.
+pub fn toggle_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, selected: bool, t: hero.theme.Theme, spec: Button, move toggle: Msg) {
+    let c = spec.color
+    let h = control_height(spec.size)
+    let style = ui.Style {
+        focus_for: v.scope_id().child(key)
+        font: font(control_font(t, spec.size), ui.FACE_MEDIUM), text_trim: .Cap
+        color: .Some(ink(if selected { t.soft_foreground(c) } else { t.foreground }))
+        bg: .Some(ink(if selected { t.soft(c, false) } else if spec.variant == .Ghost { clear() } else { t.default }))
+        hover_bg: .Some(ink(if selected { t.soft(c, true) } else { t.hover(.Default) }))
+        pressed_bg: .Some(ink(t.soft(c, true))), transition: .Curve(motion.SWIFT.enter)
+        radius: if spec.radius == .Full { h * 0.5 } else { t.corner(spec.radius) }, pad: ui.Insets.xy(14.0, 0.0)
+        opacity: opacity(t, spec.disabled || spec.pending)
+    }
+    v.button_box(key, label, if spec.full_width { .Fill } else { .Hug }, .Fixed(h), v.style(style), move toggle)
+    v.describe(ui.SELECTABLE | disabled_flag(spec.disabled || spec.pending) | (if selected { ui.SELECTED } else { 0u8 }), if spec.pending { "Busy" } else if selected { "Pressed" } else { "Released" })
+}
+
+/// Inline link. The application owns URL policy and effects.
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, label: str, color: hero.core.Color, disabled: bool, t: hero.theme.Theme, move open: Msg) {
+    let tint = if color == .Default { t.link } else { t.soft_foreground(color) }
+    let st = ui.Style {
+        focus_for: v.scope_id().child(key)
+        font: font(t.font_sm, ui.FACE_MEDIUM), color: .Some(ink(tint)), bg: .Some(ui.Color.clear()), hover_color: .Some(ink(t.role(color).color))
+        pad: ui.Insets.xy(0.0, 2.0), hover_opacity: .Some(0.8), pressed_opacity: .Some(0.65)
+        opacity: opacity(t, disabled), text_trim: .Cap, transition: .Curve(motion.SNAP.enter)
+    }
+    v.button_box(key, label, .Hug, .Fixed(24.0), v.style(st), move open)
+    v.describe(disabled_flag(disabled), "Link")
+}
+
+/// Current breadcrumb is inert. Other entries dispatch their original index.
+pub fn breadcrumbs<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], t: hero.theme.Theme, send: (u64) -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        let current = v.style(label_style(t.foreground, t.font_sm, ui.FACE_MEDIUM))
+        for i in 0..items.len() {
+            v.row_ix(i, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if i > 0 { hero_icon(mut v, "separator", .ChevronRight, 14.0, t.muted, "") }
+                if i + 1 == items.len() {
+                    v.text("current", items[i].label, current)
+                    v.describe(ui.READ_ONLY, "Current page")
+                } else { link(mut v, "link", items[i].label, .Default, items[i].disabled, t, send(i)) }
+            }
+        }
+    }
+}
+
+/// A labelled toolbar region for related commands.
+pub fn toolbar<Msg>(mut v: ui.View<Msg>, key: str, name: str, t: hero.theme.Theme, body: (mut ui.View<Msg>) -> ()) {
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.all(4.0), style: v.style(elevated(t, t.surface, 2.0 * t.radius, false)) }) { mut v => body(mut v) }
+    v.describe(0, name)
+}
+
+/// A compact keyboard shortcut, with one accessible label for the whole chord.
+pub fn kbd<Msg>(mut v: ui.View<Msg>, key: str, chord: str, t: hero.theme.Theme) {
+    let base = solid(t.default, t.radius * 0.75)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, justify: .Center, pad: ui.Insets.xy(7.0, 0.0), style: v.style(base) }) { mut v =>
+        caption(mut v, "keys", chord, t.foreground, t.font_xs, ui.FACE_MONO)
+    }
+    v.describe(ui.READ_ONLY, chord)
+}
+
+/// A row of selectable tags keyed by stable item IDs.
+pub fn tag_group<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, items: [Item], selected: hero.core.SelectedKeys, t: hero.theme.Theme, send: (u64) -> Msg) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        for i in 0..items.len() {
+            let item = items[i]
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                toggle_button(mut v, "tag", item.label, selected.contains(item.key), t, Button { size: .Sm, disabled: item.disabled }, send(i))
+            }
+        }
+    }
+}
+
+/// Compact bounded pagination. Work stays constant even for very large page counts.
+pub fn pagination<Msg: std.Storable>(mut v: ui.View<Msg>, key: str, page: u64, total: u64, t: hero.theme.Theme, send: (u64) -> Msg) {
+    if total == 0 { return }
+    let current = std.num.clamp(page, 1u64, total)
+    let lo = if current > 1 { current - 1 } else { 1 }
+    let hi = if current < total { current + 1 } else { current }
+    v.row(key, ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        let nav = Button { variant: .Ghost, icon_only: true, size: .Sm }
+        button(mut v, "prev", "Previous page", t, Button { disabled: current == 1, icon: .Some(.ChevronLeft), ..nav }, send(lo))
+        let plain = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ink(t.default)), color: .Some(ink(t.foreground)), corners: .Circle, text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.all(0.0), font: font(t.font_sm, ui.FACE_MEDIUM) })
+        let chosen = v.style(ui.Style { bg: .Some(ink(t.default)), color: .Some(ink(t.foreground)), corners: .Circle, text_trim: .Cap, text_align: .Some(.Center), pad: ui.Insets.all(0.0), font: font(t.font_sm, ui.FACE_SEMIBOLD), transition: .Curve(motion.SWIFT.enter) })
+        let muted = v.style(label_style(t.muted, t.font_sm, ui.FACE_REGULAR))
+        let pages = [1u64, lo, current, hi, total]
+        let prev: u64 = 0
+        for index in 0..5 {
+            let n = pages[index]
+            if n == prev { continue }
+            let ellipsis = n - prev > 1
+            prev = n
+            v.row_ix(n, ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                if ellipsis { v.text("more", "…", muted) }
+                let shape = v.lookup_style(if n == current { chosen } else { plain })
+                let page_style = v.style(shape.with_focus_for(v.scope_id().child("action")))
+                v.button_box("action", "$n", .Fixed(32.0), .Fixed(32.0), page_style, send(n))
+                v.describe(if n == current { ui.SELECTED } else { ui.SELECTABLE }, "Page $n")
+            }
+        }
+        button(mut v, "next", "Next page", t, Button { disabled: current == total, icon: .Some(.ChevronRight), ..nav }, send(hi))
+    }
+}
